@@ -1,0 +1,560 @@
+// trains macrograd's LLaMA-style char GPT on tiny shakespeare with the kernels from kernels/:
+// train_gpt.py with POSITIONS = "rope", NORM = "rms" and MLP = "swiglu", one layer.
+// ids (B, T) of characters, B = 8, T = 16, dim 32, 4 heads of 8, swiglu hidden 85:
+//
+//    x0 = tok[ids]
+//    h1 = rms_norm(x0) * g1;  q, k, v = h1 @ Wq + bq, ...;  q, k turned by rope
+//    x1 = x0 + attention(q, k, v, causal) @ Wo + bo
+//    h2 = rms_norm(x1) * g2
+//    x2 = x1 + (silu(h2 @ Wg + bg) * (h2 @ Wu + bu)) @ Wd + bd
+//    logits = (rms_norm(x2) * gf) @ Wh + bh,  cross entropy with the next characters
+//
+// then AdamW (lr 0.01, weight decay 0.01) with the lr falling along a cosine over the 1500
+// steps. the backward is written out by hand layer by layer, no autograd. all 16,907 weights
+// sit in one buffer, as do their gradients and Adam's m and v, so one launch updates them.
+//
+// the weights and batches are the ones macrograd's run uses. it builds the model after
+// random.seed(0) and draws batch starts from random.Random(2) (training) and Random(1) (the
+// 16 val batches), so PyRandom below is python's random module: the same Mersenne twister,
+// seeded the same way, and the same formulas for random(), uniform, gauss and randrange.
+// the weights are made in double, as in macrograd, and rounded to float once.
+//
+// the kernel files are included whole, each inside its own namespace, with
+// MACROGRAD_NO_MAIN so their tests are left out, as in mnist/train_mlp.cu.
+//
+//   ./build/train_gpt           trains for 1500 steps, printing the train loss and the loss
+//                               on the 16 val batches every 100 steps, like train_gpt.py
+//   ./build/train_gpt --check   checks the batches, the starting weights, the first step's
+//                               gradients and the first 10 losses against macrograd's
+//                               (tests/gpt_macrograd.txt, from tests/make_gpt_fixture.py)
+//
+// needs data/tinyshakespeare.txt (macrograd's datasets/tinyshakespeare.txt, or
+// https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt).
+// build and run from the repo root:
+//   nvcc -O3 -arch=native -std=c++17 gpt/train_gpt.cu -lcublas -o build/train_gpt && ./build/train_gpt
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <tuple>
+#include <vector>
+#include <cub/cub.cuh>
+#include <cublas_v2.h>
+#include "../kernels/common.h"
+
+#define MACROGRAD_NO_MAIN
+namespace emb {
+#include "../kernels/embedding.cu"
+}
+namespace rms {
+#include "../kernels/rms_norm.cu"
+}
+namespace rp {
+#include "../kernels/rope.cu"
+}
+namespace attb {
+#include "../kernels/attention_backward.cu"
+}
+namespace sw {
+#include "../kernels/swiglu.cu"
+}
+namespace xent {
+#include "../kernels/cross_entropy.cu"
+}
+namespace opt {
+#include "../kernels/optim.cu"
+}
+namespace lin = attb::naive::lin;
+
+const int T = 16, D = 32, H = 4, HD = D / H, F = 8 * D / 3, B = 8, N = B * T;
+const int STEPS = 1500, VAL_BATCHES = 16, CHECK_STEPS = 10;
+const double LR = 0.01, WEIGHT_DECAY = 0.01;
+const int THREADS = 256;
+
+// ---- python's random module ----
+
+struct PyRandom {
+    uint32_t mt[624];
+    int idx = 624;
+    bool has_gauss = false;
+    double gauss_next = 0.0;
+
+    // random.seed(n) for an int n below 2^32: init_by_array with the one-word key [n]
+    explicit PyRandom(uint32_t n) {
+        mt[0] = 19650218u;
+        for (int i = 1; i < 624; i++) mt[i] = 1812433253u * (mt[i - 1] ^ (mt[i - 1] >> 30)) + i;
+        int i = 1;
+        for (int k = 624; k; k--) {
+            mt[i] = (mt[i] ^ ((mt[i - 1] ^ (mt[i - 1] >> 30)) * 1664525u)) + n;
+            if (++i >= 624) mt[0] = mt[623], i = 1;
+        }
+        for (int k = 623; k; k--) {
+            mt[i] = (mt[i] ^ ((mt[i - 1] ^ (mt[i - 1] >> 30)) * 1566083941u)) - i;
+            if (++i >= 624) mt[0] = mt[623], i = 1;
+        }
+        mt[0] = 0x80000000u;
+    }
+
+    uint32_t next() {
+        if (idx >= 624) {
+            for (int k = 0; k < 624; k++) {
+                uint32_t y = (mt[k] & 0x80000000u) | (mt[(k + 1) % 624] & 0x7fffffffu);
+                mt[k] = mt[(k + 397) % 624] ^ (y >> 1) ^ (y & 1 ? 0x9908b0dfu : 0u);
+            }
+            idx = 0;
+        }
+        uint32_t y = mt[idx++];
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        return y ^ (y >> 18);
+    }
+
+    // 53 random bits from two numbers
+    double random() {
+        uint32_t a = next() >> 5, b = next() >> 6;
+        return (a * 67108864.0 + b) * (1.0 / 9007199254740992.0);
+    }
+
+    double uniform(double a, double b) { return a + (b - a) * random(); }
+
+    // Box-Muller, two values at a time, the second kept for the next call
+    double gauss(double mu, double sigma) {
+        double z;
+        if (has_gauss) {
+            z = gauss_next, has_gauss = false;
+        } else {
+            double x2pi = random() * 2.0 * M_PI, g2rad = sqrt(-2.0 * log(1.0 - random()));
+            z = cos(x2pi) * g2rad;
+            gauss_next = sin(x2pi) * g2rad, has_gauss = true;
+        }
+        return mu + z * sigma;
+    }
+
+    // randrange(n), n < 2^32: the top bit_length(n) bits of a number, again until below n
+    uint32_t randrange(uint32_t n) {
+        int k = 0;
+        while (k < 32 && (n >> k)) k++;
+        uint32_t r;
+        do r = next() >> (32 - k);
+        while (r >= n);
+        return r;
+    }
+};
+
+// ---- data ----
+
+struct Text {
+    std::vector<int> train, val;
+    int vocab;
+};
+
+Text load_text(const std::string &path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        fprintf(stderr, "can't open %s, see the top of gpt/train_gpt.cu\n", path.c_str());
+        exit(1);
+    }
+    std::string s((std::istreambuf_iterator<char>(f)), {});
+    for (unsigned char c : s) {
+        if (c >= 128) {
+            fprintf(stderr, "%s isn't plain ascii, so bytes and python's characters would differ\n", path.c_str());
+            exit(1);
+        }
+    }
+    // sorted(set(text)): ids in byte order
+    int id[128];
+    bool used[128] = {};
+    for (unsigned char c : s) used[c] = true;
+    Text t;
+    t.vocab = 0;
+    for (int c = 0; c < 128; c++) id[c] = used[c] ? t.vocab++ : -1;
+    size_t split = (size_t)(0.9 * s.size());
+    for (size_t i = 0; i < s.size(); i++) (i < split ? t.train : t.val).push_back(id[(unsigned char)s[i]]);
+    return t;
+}
+
+// get_batch: B random windows, the inputs and the character after each position
+void batch(const std::vector<int> &data, PyRandom &rng, int *inputs, int *targets, uint32_t *starts = nullptr) {
+    for (int b = 0; b < B; b++) {
+        uint32_t s = rng.randrange((uint32_t)(data.size() - T));
+        if (starts) starts[b] = s;
+        for (int t = 0; t < T; t++) inputs[b * T + t] = data[s + t], targets[b * T + t] = data[s + t + 1];
+    }
+}
+
+// ---- weights ----
+
+// the tensors in the order macrograd makes them, so the random numbers go to the same places
+struct Tensor {
+    const char *name;
+    int rows, cols;
+    char init;  // 'g' gauss(0, 1), 'u' uniform(-rows^-0.5, rows^-0.5), '1' ones, '0' zeros
+    size_t offset;
+    size_t size() const { return (size_t)rows * cols; }
+};
+
+struct Model {
+    std::vector<Tensor> t;
+    size_t total = 0;
+    void add(const char *name, int rows, int cols, char init) {
+        t.push_back({name, rows, cols, init, total});
+        total += (size_t)rows * cols;
+    }
+    explicit Model(int V) {
+        add("tok", V, D, 'g');
+        add("ln1", 1, D, '1');
+        add("wq", D, D, 'u'), add("bq", 1, D, '0');
+        add("wk", D, D, 'u'), add("bk", 1, D, '0');
+        add("wv", D, D, 'u'), add("bv", 1, D, '0');
+        add("wo", D, D, 'u'), add("bo", 1, D, '0');
+        add("ln2", 1, D, '1');
+        add("wg", D, F, 'u'), add("bg", 1, F, '0');
+        add("wu", D, F, 'u'), add("bu", 1, F, '0');
+        add("wd", F, D, 'u'), add("bd", 1, D, '0');
+        add("lnf", 1, D, '1');
+        add("wh", D, V, 'u'), add("bh", 1, V, '0');
+    }
+    const Tensor &operator[](const char *name) const {
+        for (auto &x : t)
+            if (!strcmp(x.name, name)) return x;
+        fprintf(stderr, "no tensor %s\n", name);
+        exit(1);
+    }
+    // random.seed(0), then each tensor in turn, in double
+    std::vector<double> init() const {
+        PyRandom rng(0);
+        std::vector<double> w(total);
+        for (auto &x : t) {
+            double bound = pow((double)x.rows, -0.5);
+            for (size_t i = 0; i < x.size(); i++) {
+                double &v = w[x.offset + i];
+                v = x.init == 'g' ? rng.gauss(0.0, 1.0) : x.init == 'u' ? rng.uniform(-bound, bound) : x.init == '1' ? 1.0 : 0.0;
+            }
+        }
+        return w;
+    }
+};
+
+// ---- kernels of its own: heads apart and back together ----
+
+// (B, T, H, HD), which is (N, D), to (B, H, T, HD) for SPLIT, and back for !SPLIT
+template <bool SPLIT>
+__global__ void heads_kernel(const float *in, float *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N * D) {
+        return;
+    }
+    int c = i % HD, h = (i / HD) % H, t = (i / D) % T, b = i / (T * D);
+    int j = ((b * H + h) * T + t) * HD + c;
+    if (SPLIT) {
+        out[j] = in[i];
+    } else {
+        out[i] = in[j];
+    }
+}
+
+void split_heads(const float *in, float *out) { heads_kernel<true><<<(N * D + THREADS - 1) / THREADS, THREADS>>>(in, out); }
+void merge_heads(const float *in, float *out) { heads_kernel<false><<<(N * D + THREADS - 1) / THREADS, THREADS>>>(in, out); }
+
+// ---- the GPU side ----
+
+float *alloc(size_t n) {
+    float *p;
+    CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(float)));
+    return p;
+}
+
+struct Gpt {
+    const Model &m;
+    int V;
+    float *w, *dw, *adam_m, *adam_v;
+    const float *W(const char *name) const { return w + m[name].offset; }
+    float *dW(const char *name) const { return dw + m[name].offset; }
+    float2 *rope;
+    // activations, N rows each, and what the backward needs of them
+    float *x0, *h1, *r1, *q, *k, *v, *qh, *kh, *vh, *qr, *kr, *S, *att, *o, *x1, *h2, *r2, *gp, *up, *s, *x2, *h3,
+        *r3, *logits, *row_loss, *loss, *one;
+    float2 *stats;
+    // their gradients, in one buffer zeroed every step
+    float *g, *dlogits, *dh3, *dx2, *ds, *dgp, *dup, *dh2, *dx1, *dO, *datt, *dqr, *dkr, *dqh, *dkh, *dvh, *dq, *dk,
+        *dv, *dh1, *dx0, *P, *dP, *scratch;
+    size_t g_size;
+    opt::AdamW adam{LR, 0.9, 0.999, 1e-8, WEIGHT_DECAY};
+
+    Gpt(const Model &model, int vocab, const std::vector<double> &w0) : m(model), V(vocab) {
+        w = alloc(m.total), dw = alloc(m.total), adam_m = alloc(m.total), adam_v = alloc(m.total);
+        std::vector<float> wf(w0.begin(), w0.end());
+        CUDA_CHECK(cudaMemcpy(w, wf.data(), m.total * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(adam_m, 0, m.total * sizeof(float)));
+        CUDA_CHECK(cudaMemset(adam_v, 0, m.total * sizeof(float)));
+        std::vector<float2> table = rp::rope_table(T, HD, 10000.0, 0);
+        CUDA_CHECK(cudaMalloc(&rope, table.size() * sizeof(float2)));
+        CUDA_CHECK(cudaMemcpy(rope, table.data(), table.size() * sizeof(float2), cudaMemcpyHostToDevice));
+        float **nd[] = {&x0, &h1, &q, &k, &v, &qh, &kh, &vh, &qr, &kr, &att, &o, &x1, &h2, &x2, &h3};
+        for (auto p : nd) *p = alloc(N * D);
+        float **nf[] = {&gp, &up, &s};
+        for (auto p : nf) *p = alloc((size_t)N * F);
+        r1 = alloc(N), r2 = alloc(N), r3 = alloc(N), logits = alloc((size_t)N * V), row_loss = alloc(N);
+        S = alloc((size_t)B * H * T * T), loss = alloc(1), one = alloc(1);
+        CUDA_CHECK(cudaMalloc(&stats, N * sizeof(float2)));
+        float h_one = 1.0f;
+        CUDA_CHECK(cudaMemcpy(one, &h_one, sizeof(float), cudaMemcpyHostToDevice));
+        // the gradients that get added into, one after another in g
+        size_t sizes[] = {(size_t)N * V, N * D, N * D, (size_t)N * F, (size_t)N * F, (size_t)N * F, N * D,
+                          N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D,
+                          (size_t)B * H * T * T, (size_t)B * H * T * T, N * D};
+        float **gs[] = {&dlogits, &dh3, &dx2, &ds, &dgp, &dup, &dh2, &dx1, &dO, &datt, &dqr, &dkr, &dqh, &dkh,
+                        &dvh, &dq, &dk, &dv, &dh1, &dx0, &P, &dP, &scratch};
+        g_size = 0;
+        for (size_t x : sizes) g_size += x;
+        g = alloc(g_size);
+        size_t at = 0;
+        for (int i = 0; i < 23; i++) *gs[i] = g + at, at += sizes[i];
+    }
+
+    // the loss of one batch into *loss; ids and targets on the GPU
+    void forward(const int *ids, const int *targets) {
+        emb::embedding_forward(W("tok"), ids, x0, V, D, N);
+        rms::rms_norm_forward(x0, W("ln1"), h1, r1, N, D);
+        lin::linear_forward(h1, W("wq"), W("bq"), q, N, D, D);
+        lin::linear_forward(h1, W("wk"), W("bk"), k, N, D, D);
+        lin::linear_forward(h1, W("wv"), W("bv"), v, N, D, D);
+        split_heads(q, qh), split_heads(k, kh), split_heads(v, vh);
+        rp::rope_forward(qh, qr, rope, (size_t)B * H * T, T, HD);
+        rp::rope_forward(kh, kr, rope, (size_t)B * H * T, T, HD);
+        attb::naive::attention_naive(qr, kr, vh, S, att, B * H, T, T, HD, HD, true);
+        merge_heads(att, o);
+        // x1 = x0 + o @ Wo + bo: the matmul adds into a copy of x0
+        CUDA_CHECK(cudaMemcpyAsync(x1, x0, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
+        lin::matmul<false, false>(o, W("wo"), x1, W("bo"), true, N, D, D);
+        rms::rms_norm_forward(x1, W("ln2"), h2, r2, N, D);
+        lin::linear_forward(h2, W("wg"), W("bg"), gp, N, D, F);
+        lin::linear_forward(h2, W("wu"), W("bu"), up, N, D, F);
+        sw::swiglu_gate(gp, up, s, (size_t)N * F);
+        CUDA_CHECK(cudaMemcpyAsync(x2, x1, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
+        lin::matmul<false, false>(s, W("wd"), x2, W("bd"), true, N, D, F);
+        rms::rms_norm_forward(x2, W("lnf"), h3, r3, N, D);
+        lin::linear_forward(h3, W("wh"), W("bh"), logits, N, D, V);
+        xent::cross_entropy(logits, targets, row_loss, stats, loss, N, V);
+    }
+
+    // the gradients of *loss into dw, in the reverse order of forward
+    void backward(const int *ids, const int *targets) {
+        CUDA_CHECK(cudaMemsetAsync(g, 0, g_size * sizeof(float)));
+        CUDA_CHECK(cudaMemsetAsync(dw, 0, m.total * sizeof(float)));
+        xent::cross_entropy_backward(logits, targets, stats, one, dlogits, N, V);
+        lin::linear_backward(h3, W("wh"), dlogits, dh3, dW("wh"), dW("bh"), N, D, V);
+        rms::rms_norm_backward(x2, W("lnf"), dh3, r3, dx2, dW("lnf"), N, D);
+        // x2 = x1 + mlp: dx2 goes to both, the mlp's output and x1
+        CUDA_CHECK(cudaMemcpyAsync(dx1, dx2, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
+        lin::linear_backward(s, W("wd"), dx2, ds, dW("wd"), dW("bd"), N, F, D);
+        sw::swiglu_gate_backward(gp, up, ds, dgp, dup, (size_t)N * F);
+        lin::linear_backward(h2, W("wg"), dgp, dh2, dW("wg"), dW("bg"), N, D, F);
+        lin::linear_backward(h2, W("wu"), dup, dh2, dW("wu"), dW("bu"), N, D, F);
+        rms::rms_norm_backward(x1, W("ln2"), dh2, r2, dx1, dW("ln2"), N, D);
+        // x1 = x0 + attention: the same
+        CUDA_CHECK(cudaMemcpyAsync(dx0, dx1, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
+        lin::linear_backward(o, W("wo"), dx1, dO, dW("wo"), dW("bo"), N, D, D);
+        split_heads(dO, datt);
+        attb::attention_backward(qr, kr, vh, datt, dqr, dkr, dvh, P, dP, scratch, B * H, T, T, HD, HD, true);
+        rp::rope_backward(dqr, dqh, rope, (size_t)B * H * T, T, HD);
+        rp::rope_backward(dkr, dkh, rope, (size_t)B * H * T, T, HD);
+        merge_heads(dqh, dq), merge_heads(dkh, dk), merge_heads(dvh, dv);
+        lin::linear_backward(h1, W("wq"), dq, dh1, dW("wq"), dW("bq"), N, D, D);
+        lin::linear_backward(h1, W("wk"), dk, dh1, dW("wk"), dW("bk"), N, D, D);
+        lin::linear_backward(h1, W("wv"), dv, dh1, dW("wv"), dW("bv"), N, D, D);
+        rms::rms_norm_backward(x0, W("ln1"), dh1, r1, dx0, dW("ln1"), N, D);
+        emb::embedding_backward_sorted(ids, dx0, dW("tok"), V, D, N);
+    }
+
+    // step is 1 for the first step; the lr is the cosine schedule's before it moves on
+    void update(int step) {
+        adam.lr = LR * (1.0 + cos(M_PI * (step - 1) / STEPS)) / 2.0;
+        adam.t = step;
+        adam.launch(w, dw, adam_m, adam_v, m.total);
+    }
+};
+
+// ---- the run ----
+
+double hash_mix(size_t i) { return (double)(uint32_t)(i * 2654435761ull) / 4294967296.0 - 0.5; }
+
+std::vector<std::string> fixture_lines(const char *key) {
+    std::ifstream f("tests/gpt_macrograd.txt");
+    if (!f) {
+        fprintf(stderr, "can't open tests/gpt_macrograd.txt, run from the repo root\n");
+        exit(1);
+    }
+    std::vector<std::string> out;
+    for (std::string line; std::getline(f, line);) {
+        if (line.rfind(std::string(key) + " ", 0) == 0) out.push_back(line.substr(strlen(key) + 1));
+    }
+    return out;
+}
+
+int check(const Text &text, const Model &model) {
+    bool ok = true;
+    // the first batch starts
+    for (auto [key, data, seed] : {std::tuple{"train_starts", &text.train, 2u}, std::tuple{"val_starts", &text.val, 1u}}) {
+        PyRandom rng(seed);
+        int in[N], tg[N];
+        uint32_t starts[B];
+        batch(*data, rng, in, tg, starts);
+        std::istringstream want(fixture_lines(key).at(0));
+        bool same = true;
+        for (int b = 0; b < B; b++) {
+            uint32_t x;
+            want >> x;
+            same = same && x == starts[b];
+        }
+        printf("%s: %s\n", key, same ? "same as macrograd" : "DIFFERENT");
+        ok = ok && same;
+    }
+    // the starting weights, in double
+    std::vector<double> w0 = model.init();
+    double worst = 0.0;
+    for (auto &line : fixture_lines("weights")) {
+        std::istringstream in(line);
+        std::string name;
+        size_t n;
+        double sum, sq, first[3];
+        in >> name >> n >> sum >> sq >> first[0] >> first[1] >> first[2];
+        const Tensor &t = model[name.c_str()];
+        double s = 0.0, s2 = 0.0;
+        for (size_t i = 0; i < t.size(); i++) s += w0[t.offset + i], s2 += w0[t.offset + i] * w0[t.offset + i];
+        double e = std::max(fabs(s - sum) / (1.0 + fabs(sum)), fabs(s2 - sq) / (1.0 + sq));
+        for (int i = 0; i < 3; i++) e = std::max(e, fabs(w0[t.offset + i] - first[i]));
+        if (n != t.size()) e = INFINITY;
+        worst = std::max(worst, e);
+    }
+    bool good = worst < 1e-12;
+    printf("starting weights, largest difference from macrograd's: %.2e, %s\n", worst, good ? "ok" : "WRONG");
+    ok = ok && good;
+
+    // the first steps, on the first batches
+    Gpt gpt(model, text.vocab, w0);
+    PyRandom rng(2);
+    int *d_ids, *d_tg;
+    CUDA_CHECK(cudaMalloc(&d_ids, N * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_tg, N * sizeof(int)));
+    std::vector<std::string> steps = fixture_lines("step");
+    double loss_diff = 0.0;
+    for (int step = 1; step <= CHECK_STEPS; step++) {
+        int in[N], tg[N];
+        batch(text.train, rng, in, tg);
+        CUDA_CHECK(cudaMemcpy(d_ids, in, sizeof(in), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tg, tg, sizeof(tg), cudaMemcpyHostToDevice));
+        gpt.forward(d_ids, d_tg);
+        gpt.backward(d_ids, d_tg);
+        if (step == 1) {
+            std::vector<float> grads(model.total);
+            CUDA_CHECK(cudaMemcpy(grads.data(), gpt.dw, model.total * sizeof(float), cudaMemcpyDeviceToHost));
+            double worst_g = 0.0;
+            printf("\nfirst step's gradients, relative to macrograd's (size, mix):\n");
+            for (auto &line : fixture_lines("grads")) {
+                std::istringstream in(line);
+                std::string name;
+                double norm, mix;
+                in >> name >> norm >> mix;
+                const Tensor &t = model[name.c_str()];
+                double n2 = 0.0, mx = 0.0, scale = 0.0;
+                for (size_t i = 0; i < t.size(); i++) {
+                    double x = grads[t.offset + i];
+                    n2 += x * x, mx += x * hash_mix(i), scale += fabs(x);
+                }
+                // the mix is a sum of terms of both signs, so it's compared to the size of its terms
+                double en = fabs(sqrt(n2) - norm) / norm, em = fabs(mx - mix) / (0.5 * scale);
+                printf("  %-4s %.1e %.1e\n", name.c_str(), en, em);
+                worst_g = std::max({worst_g, en, em});
+            }
+            bool good_g = worst_g < 1e-4;
+            printf("largest %.2e, %s\n\n", worst_g, good_g ? "ok" : "WRONG");
+            ok = ok && good_g;
+        }
+        gpt.update(step);
+        float got;
+        CUDA_CHECK(cudaMemcpy(&got, gpt.loss, sizeof(float), cudaMemcpyDeviceToHost));
+        std::istringstream line(steps.at(step - 1));
+        int s;
+        double want;
+        line >> s >> want;
+        printf("step %2d: loss %.6f, macrograd %.6f, difference %.1e\n", step, got, want, got - want);
+        loss_diff = std::max(loss_diff, fabs(got - want));
+    }
+    good = loss_diff < 1e-4;
+    printf("largest loss difference %.2e, %s\n", loss_diff, good ? "ok" : "WRONG");
+    ok = ok && good;
+    printf("\n%s\n", ok ? "all ok" : "SOMETHING IS WRONG");
+    return ok ? 0 : 1;
+}
+
+int train(const Text &text, const Model &model) {
+    // every batch up front: the 1500 training batches and the 16 val ones
+    std::vector<int> ids((size_t)STEPS * N), tg((size_t)STEPS * N), vids(VAL_BATCHES * N), vtg(VAL_BATCHES * N);
+    PyRandom val_rng(1), rng(2);
+    for (int i = 0; i < VAL_BATCHES; i++) batch(text.val, val_rng, &vids[i * N], &vtg[i * N]);
+    for (int i = 0; i < STEPS; i++) batch(text.train, rng, &ids[(size_t)i * N], &tg[(size_t)i * N]);
+    int *d_ids, *d_tg, *d_vids, *d_vtg;
+    int **dst[] = {&d_ids, &d_tg, &d_vids, &d_vtg};
+    std::vector<int> *src[] = {&ids, &tg, &vids, &vtg};
+    for (int i = 0; i < 4; i++) {
+        CUDA_CHECK(cudaMalloc(dst[i], src[i]->size() * sizeof(int)));
+        CUDA_CHECK(cudaMemcpy(*dst[i], src[i]->data(), src[i]->size() * sizeof(int), cudaMemcpyHostToDevice));
+    }
+    Gpt gpt(model, text.vocab, model.init());
+    float *losses = alloc(STEPS);
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    float train_ms = 0.0f;
+    printf("%d parameters\n", (int)model.total);
+    for (int step = 1; step <= STEPS; step++) {
+        if (step % 100 == 1) {
+            CUDA_CHECK(cudaEventRecord(start));
+        }
+        const int *in = d_ids + (size_t)(step - 1) * N, *t = d_tg + (size_t)(step - 1) * N;
+        gpt.forward(in, t);
+        gpt.backward(in, t);
+        gpt.update(step);
+        CUDA_CHECK(cudaMemcpyAsync(losses + step - 1, gpt.loss, sizeof(float), cudaMemcpyDeviceToDevice));
+        if (step % 100 == 0) {
+            CUDA_CHECK(cudaEventRecord(stop));
+            CUDA_CHECK(cudaEventSynchronize(stop));
+            CUDA_CHECK(cudaGetLastError());
+            float ms;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+            train_ms += ms;
+            std::vector<float> l(100);
+            CUDA_CHECK(cudaMemcpy(l.data(), losses + step - 100, 100 * sizeof(float), cudaMemcpyDeviceToHost));
+            double running = 0.0, val = 0.0;
+            for (float x : l) running += x;
+            for (int i = 0; i < VAL_BATCHES; i++) {
+                gpt.forward(d_vids + i * N, d_vtg + i * N);
+                float x;
+                CUDA_CHECK(cudaMemcpy(&x, gpt.loss, sizeof(float), cudaMemcpyDeviceToHost));
+                val += x;
+            }
+            printf("step %d | train loss %.3f | val loss %.3f | %.2fs\n", step, running / 100, val / VAL_BATCHES,
+                   train_ms / 1e3);
+        }
+    }
+    printf("\n%.3f ms per training step\n", train_ms / STEPS);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    bool checking = argc > 1 && !strcmp(argv[1], "--check");
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    printf("gpu: %s, %d SMs\n", prop.name, prop.multiProcessorCount);
+    Text text = load_text("data/tinyshakespeare.txt");
+    printf("%zu characters, %d different\n", text.train.size() + text.val.size(), text.vocab);
+    Model model(text.vocab);
+    return checking ? check(text, model) : train(text, model);
+}
