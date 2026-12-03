@@ -262,6 +262,9 @@ __global__ void heads_kernel(const float *in, float *out) {
 void split_heads(const float *in, float *out) { heads_kernel<true><<<(N * D + THREADS - 1) / THREADS, THREADS>>>(in, out); }
 void merge_heads(const float *in, float *out) { heads_kernel<false><<<(N * D + THREADS - 1) / THREADS, THREADS>>>(in, out); }
 
+// the lr of step 1, 2, ..., STEPS: the cosine schedule, which moves on after each step
+double lr_at(int step) { return LR * (1.0 + cos(M_PI * (step - 1) / STEPS)) / 2.0; }
+
 // ---- the GPU side ----
 
 float *alloc(size_t n) {
@@ -373,9 +376,8 @@ struct Gpt {
         emb::embedding_backward_sorted(ids, dx0, dW("tok"), V, D, N);
     }
 
-    // step is 1 for the first step; the lr is the cosine schedule's before it moves on
     void update(int step) {
-        adam.lr = LR * (1.0 + cos(M_PI * (step - 1) / STEPS)) / 2.0;
+        adam.lr = lr_at(step);
         adam.t = step;
         adam.launch(w, dw, adam_m, adam_v, m.total);
     }
@@ -435,6 +437,19 @@ int check(const Text &text, const Model &model) {
     }
     bool good = worst < 1e-12;
     printf("starting weights, largest difference from macrograd's: %.2e, %s\n", worst, good ? "ok" : "WRONG");
+    ok = ok && good;
+
+    // the lr schedule
+    double lr_diff = 0.0;
+    for (auto &line : fixture_lines("lr")) {
+        std::istringstream in(line);
+        int step;
+        double want;
+        in >> step >> want;
+        lr_diff = std::max(lr_diff, fabs(lr_at(step) - want) / LR);
+    }
+    good = lr_diff < 1e-12;
+    printf("lr schedule, largest difference from macrograd's: %.2e of the lr, %s\n", lr_diff, good ? "ok" : "WRONG");
     ok = ok && good;
 
     // the first steps, on the first batches
