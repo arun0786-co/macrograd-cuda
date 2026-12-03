@@ -18,6 +18,7 @@
 //   nvcc -O3 -arch=native -std=c++17 kernels/swiglu.cu -o build/swiglu && ./build/swiglu
 
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <vector>
@@ -145,10 +146,10 @@ int main() {
         CUDA_CHECK(cudaMemset(dst[k], 0xff, (n + PAST) * sizeof(float)));
         CUDA_CHECK(cudaMemcpy(dst[k], src[k], n * sizeof(float), cudaMemcpyHostToDevice));
     }
-    // a and b hold 3.004 (bytes 0x40) past the end instead of nan: a thread that runs past
-    // the end then writes a number, which the check sees, where nan in would give nan out
-    CUDA_CHECK(cudaMemset(a + n, 0x40, PAST * sizeof(float)));
-    CUDA_CHECK(cudaMemset(b + n, 0x40, PAST * sizeof(float)));
+    // past the end, a, b, dout, da and db hold 3.004 (bytes 0x40) instead of nan: a thread
+    // that runs past the end then writes a number to out, or changes da and db, which the
+    // check sees, where nan in would give nan out
+    for (float *p : {a, b, dout, da, db}) CUDA_CHECK(cudaMemset(p + n, 0x40, PAST * sizeof(float)));
     CUDA_CHECK(cudaMemset(out, 0xff, (n + PAST) * sizeof(float)));
     swiglu_gate(a, b, out, n);
     swiglu_gate_backward(a, b, dout, da, db, n);
@@ -168,7 +169,9 @@ int main() {
         }
     }
     bool past = true;
-    for (size_t i = n; i < n + PAST; i++) past = past && std::isnan(g_out[i]) && std::isnan(g_da[i]) && std::isnan(g_db[i]);
+    float marker;
+    memset(&marker, 0x40, sizeof(float));
+    for (size_t i = n; i < n + PAST; i++) past = past && std::isnan(g_out[i]) && g_da[i] == marker && g_db[i] == marker;
     bool good = e[0] < 1e-6 && e[1] < 1e-6 && e[2] < 1e-6 && past;
     printf("%zu values: largest errors out %.2e, da %.2e, db %.2e%s, %s\n", n, e[0], e[1], e[2],
            past ? "" : ", wrote past the end", good ? "ok" : "WRONG");
