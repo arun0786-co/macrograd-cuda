@@ -1,4 +1,4 @@
-// elementwise activations and their backward: relu, tanh, sigmoid, gelu
+// elementwise activations and their backward: relu, tanh, sigmoid, gelu, silu
 // one thread per element, like vector_add.
 //   forward:  y[i] = f(x[i])
 //   backward: dx[i] += dy[i] * f'(x[i])
@@ -60,6 +60,18 @@ struct Gelu {
     }
 };
 
+struct Silu {
+    // x * sigmoid(x), the gate in swiglu (LLaMA's feed-forward), as macrograd's silu.
+    // written x / (1 + e^-x): for very negative x, e^-x is inf and the result is -0, the
+    // right limit. slope: s + x s (1 - s) with s = sigmoid(x), which needs x
+    static constexpr bool slope_from_output = false;
+    __device__ static float forward(float x) { return x / (1.0f + expf(-x)); }
+    __device__ static float slope(float x) {
+        float s = 1.0f / (1.0f + expf(-x));
+        return s + x * s * (1.0f - s);
+    }
+};
+
 template <typename Op>
 __global__ void forward_kernel(const float *x, float *y, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -93,6 +105,9 @@ double gelu_slope_ref(double x) {
     double t = std::tanh(k * (x + 0.044715 * x * x * x));
     return 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * k * (1.0 + 3.0 * 0.044715 * x * x);
 }
+
+double silu_ref(double x) { return x * sigmoid_ref(x); }
+double silu_slope_ref(double x) { double s = sigmoid_ref(x); return s + x * s * (1.0 - s); }
 
 // central differences in double: (f(x + h) - f(x - h)) / 2h is off by about h^2 * f''' / 6,
 // so with h = 1e-5 a right slope agrees to far better than 1e-6
@@ -228,6 +243,7 @@ int main() {
     ok &= check<Tanh>("tanh", tanh_ref, tanh_slope_ref, x, dy, dx0, d_x, d_y, d_dy, d_dx);
     ok &= check<Sigmoid>("sigmoid", sigmoid_ref, sigmoid_slope_ref, x, dy, dx0, d_x, d_y, d_dy, d_dx);
     ok &= check<Gelu>("gelu", gelu_ref, gelu_slope_ref, x, dy, dx0, d_x, d_y, d_dy, d_dx);
+    ok &= check<Silu>("silu", silu_ref, silu_slope_ref, x, dy, dx0, d_x, d_y, d_dy, d_dx);
 
     // the fastest a kernel that reads one array and writes one can go: a device-to-device copy
     cudaEvent_t start, stop;
