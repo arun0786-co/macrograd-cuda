@@ -642,6 +642,29 @@ At batch 64 that's 14 GPU operations a step instead of 22, counting the memsets 
 
 (epoch 10 of each run.) The fused step is 22% faster and within 5% of cuBLAS with the unfused step, all with the kernels in this repo. Test accuracy after 10 epochs is 97.75%, the same as the unfused blocked runs.
 
+### Training macrograd's char GPT
+
+`gpt/train_gpt.cu` trains the LLaMA-style model from macrograd's `train_gpt.py` (`POSITIONS = "rope"`, `NORM = "rms"`, `MLP = "swiglu"`) on tiny shakespeare with the kernels here: embedding, rms norm, linear, rope, causal attention and its backward, the swiglu gate, cross entropy and AdamW with the cosine schedule. It's one layer, dim 32, 4 heads, batches of 8 windows of 16 characters, 16,907 weights. The backward is written out layer by layer. The residual adds are folded into the matmuls, which add into a copy of their input.
+
+To start from the same weights and see the same batches as macrograd's run, the program has its own copy of Python's `random` module: the same Mersenne twister, seeded the same way, with the same formulas for `random()`, `uniform`, `gauss` and `randrange`. `./build/train_gpt --check` compares with `tests/gpt_macrograd.txt`, from `tests/make_gpt_fixture.py`:
+
+- The first batch starts, training and val: the same.
+- The starting weights, made in double as in macrograd: within 4.9e-15.
+- The lr schedule at 7 steps: the same.
+- The first step's gradients, in float: within 1.3e-7 of macrograd's for all 20 tensors (their size, and a fixed mix of all their values).
+- The losses of the first 10 steps: within 3.2e-7.
+
+The full 1500-step run on the GPU and macrograd's on the CPU print the same numbers, to the 3 decimals they print:
+
+| Step | Train loss | Val loss (16 batches) |
+|---|---|---|
+| 100 | 2.746 | 2.564 |
+| 500 | 2.316 | 2.285 |
+| 1000 | 2.138 | 2.158 |
+| 1500 | 2.053 | 2.109 |
+
+A training step takes 1.69 ms on the GPU and 514 ms in macrograd, 304 times as long. At this size the GPU spends its time starting kernels. By my count from the code a step is about 335 GPU operations, and 256 of them are attention's matmuls, two for each of the 32 heads in the forward, and six in the backward, which runs the forward again. Doing all heads in one launch would cut most of them. All 9 deliberate bugs I put into copies of the program fail the check (either residual gradient missing, the key layer's gradient not reaching the norm before it, heads put together in the wrong order, no causal mask, a skipped rope backward, gradients not zeroed, `gauss` without its second value, the schedule one step off). The last of these got through at first: one step's shift changes the lr by about 1e-6 of itself in the first 10 steps, too little for the losses to show, so the check now compares the schedule itself.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
