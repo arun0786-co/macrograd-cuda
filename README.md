@@ -11,7 +11,7 @@ macrograd shows how each op and its gradient work. This repo makes those ops fas
 Each kernel gets a CPU reference, a correctness test and a timing.
 
 - [x] vector add
-- [x] elementwise ops with their backward: relu, tanh, sigmoid, gelu
+- [x] elementwise ops with their backward: relu, tanh, sigmoid, gelu, silu
 - [x] sum reduction: naive, shared memory, warp shuffle
 - [x] softmax per row, with its backward
 - [x] matmul: naive
@@ -75,9 +75,10 @@ Same n. Forward reads `x` and writes `y`, 8 bytes per element. Backward adds `dy
 | tanh | 0.372 ms, 361.2 GB/s | 0.743 ms, 361.2 GB/s | 7.0e-8 / 1.2e-7 |
 | sigmoid | 0.371 ms, 361.4 GB/s | 0.741 ms, 362.4 GB/s | 5.0e-8 / 8.4e-8 |
 | gelu | 0.371 ms, 361.8 GB/s | 0.740 ms, 362.8 GB/s | 8.3e-8 / 5.3e-7 |
+| silu | 0.371 ms, 362.0 GB/s | 0.740 ms, 363.0 GB/s | 9.5e-8 / 4.1e-7 |
 | `cudaMemcpy` device to device | 0.378 ms, 354.8 GB/s | | |
 
-All four run at the same speed as vector add and a plain copy, so they're limited by memory, not by the math: gelu's tanh and cubic cost nothing you can measure. The 1080 Ti is rated at 484 GB/s, and these reach about 75% of that. Making them faster would mean moving fewer bytes, for example by doing the activation in the same kernel as the matmul before it.
+All five run at the same speed as vector add and a plain copy, so they're limited by memory, not by the math: gelu's tanh and cubic cost nothing you can measure. The 1080 Ti is rated at 484 GB/s, and these reach about 75% of that. Making them faster would mean moving fewer bytes, for example by doing the activation in the same kernel as the matmul before it.
 
 ### Sum reduction
 
@@ -290,6 +291,16 @@ I put 8 deliberate bugs into copies of the file. Five failed the first tests, an
 - On 2^24 values the forward takes 0.375 ms (358 GB/s) and the backward 0.563 ms (358 GB/s at 12 bytes a value), both at `cudaMemcpy` speed.
 
 All 7 deliberate bugs I put into copies of the file fail the test.
+
+### SwiGLU
+
+`kernels/swiglu.cu` is the step between the matmuls of macrograd's `swiglu`, LLaMA's feed-forward `down(silu(gate(x)) * up(x))`: `out = silu(a) * b` in one kernel, and its backward `da += dout * b * silu'(a)`, `db += dout * silu(a)`. `silu(x) = x * sigmoid(x)` is also in `kernels/elementwise.cu` now, with its backward.
+
+- Against macrograd's `a.silu() * b`: within 4.2e-7.
+- The slope `silu'(x) = s + x s (1 - s)` against finite differences, and 2^24 + 7 values against a CPU version in double: largest errors 1.4e-7 for `out`, 3.9e-7 for `da` and 1.5e-7 for `db`, relative to `1 + |value|`.
+- Forward 0.555 ms (363 GB/s at 12 bytes a value), backward 1.293 ms (363 GB/s at 28 bytes), the speed of `cudaMemcpy`.
+
+All 7 deliberate bugs I put into copies of the two files fail the test. The first try missed two of them, the ones that drop the `i < n` check: past the end the buffers held nan, and nan in gives nan out, so the extra threads changed nothing the test could see. Now `a`, `b`, `dout`, `da` and `db` hold a finite marker there, and the test checks that `da` and `db` still hold it.
 
 ### Attention backward
 
