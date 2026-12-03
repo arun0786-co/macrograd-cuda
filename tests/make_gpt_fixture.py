@@ -10,6 +10,7 @@
 #   seeds      the first batch starts from random.Random(2) (training) and Random(1) (val)
 #   weights    for every tensor its size, sum, sum of squares and first 3 values
 #   steps      the loss of each of the first STEPS steps, before that step's update
+#   lr         the lr the schedule gives a few steps of the full 1500-step run
 #   grads      for every tensor after the first backward, sqrt(sum g^2) and sum g * h(i),
 #              h(i) = (i * 2654435761 mod 2^32) / 2^32 - 0.5, a fixed mix of all the values
 import math
@@ -74,6 +75,8 @@ for name, p in named:
 
 optimizer = AdamW(params, lr=0.01, weight_decay=0.01)
 schedule = CosineAnnealingLR(optimizer, T_max=TOTAL_STEPS)
+for step in (1, 2, 3, 100, 750, 1499, 1500):
+    lines.append(f"lr {step} {schedule.lr_at(step - 1):.17g}")
 rng = random.Random(2)
 for step in range(1, STEPS + 1):
     _, inputs, targets = batch(train_data, rng)
