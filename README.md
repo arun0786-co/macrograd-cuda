@@ -769,6 +769,32 @@ In welt ifd, prit woull the lord e
 
 The GPU's weights are floats and macrograd's doubles, so after 1500 steps the probabilities differ a little, and a draw that lands right on a boundary between two characters could go the other way and change the rest of the text. In these 600 draws none did. Writing takes 39.0 ms (LLaMA-style) and 35.6 ms (defaults) for 300 characters, about 0.12 ms each, mostly waiting for each character's scores to come back to the CPU. macrograd's readme gives 0.9 s with its cache and 10.6 s without.
 
+### Char GPT: more layers and a bigger model
+
+`--layers n` stacks `n` blocks, and the sizes can be set when building, `-DGPT_T=64 -DGPT_D=128 -DGPT_H=8 -DGPT_B=32`. With more than one layer the blocks' weights are named `0.wq`, `1.wq` and so on, in the order macrograd makes them. `tests/make_gpt_fixture.py --layers 2` writes a fixture for 2 LLaMA-style blocks, and `./build/train_gpt --layers 2 --check` passes it: gradients within 1.7e-7 for all 36 tensors, the first 10 losses within 3.1e-7. The one-layer and default-model checks still pass, and all 3 deliberate bugs I put into the layer plumbing fail the 2-layer check (every block reading the embedding, every block's backward starting from the top, and only the last block's backward).
+
+| Model | Weights | Val loss at 1500 | ms per step | Total |
+|---|---|---|---|---|
+| 1 layer, dim 32, T 16, batch 8 | 16,907 | 2.109 | 0.366 | 0.55 s |
+| 2 layers, same sizes | 29,557 | 2.075 | 0.670 | 1.0 s |
+| 4 layers, dim 128, 8 heads, T 64, batch 32 | 809,065 | 1.707 | 15.56 | 23 s |
+
+(LLaMA-style, lr 0.01, 1500 steps, the 16 val batches each run draws for its own sizes.) The big model's loss isn't comparable with the others': it sees 4 times as many characters per window and 16 times as many per step. One training step of the same model in macrograd took 355.5 s on a laptop CPU, so its 1500 steps would take about 6 days. On the GPU it's 23 s, and the graph doesn't help there: 15.56 ms with plain launches, 15.57 with the graph, since each launch now has real work to do. Its text after `ROMEO:` is starting to look like the plays:
+
+```text
+ROMEO:
+And better before the fears Buckinghamen to
+have fill think this the quick and the hand,
+That your not can slanding, but it not not.
+
+Second Renale her, and shame to be so?
+
+CORIOLANUS:
+Though a from this suite beauted in him.
+```
+
+Writing it took 1.48 s for 300 characters, since each character runs a whole batch of 32 windows of 64 to use one.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
