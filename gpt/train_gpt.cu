@@ -25,7 +25,9 @@
 //   ./build/train_gpt           trains for 1500 steps, printing the train loss and the loss
 //                               on the 16 val batches every 100 steps, like train_gpt.py.
 //                               it does this twice, with plain launches and with each step
-//                               replayed from a CUDA graph, and checks the losses match
+//                               replayed from a CUDA graph, and checks the losses match.
+//                               then it writes 300 characters after "ROMEO:", like
+//                               train_gpt.py, with the same random draws
 //   ./build/train_gpt --check   checks the batches, the starting weights, the first step's
 //                               gradients and the first 10 losses against macrograd's
 //                               (tests/gpt_macrograd.txt, from tests/make_gpt_fixture.py)
@@ -174,6 +176,7 @@ struct PyRandom {
 struct Text {
     std::vector<int> train, val;
     int vocab;
+    std::string chars;  // the character of each id
 };
 
 Text load_text(const std::string &path) {
@@ -195,7 +198,10 @@ Text load_text(const std::string &path) {
     for (unsigned char c : s) used[c] = true;
     Text t;
     t.vocab = 0;
-    for (int c = 0; c < 128; c++) id[c] = used[c] ? t.vocab++ : -1;
+    for (int c = 0; c < 128; c++) {
+        id[c] = used[c] ? t.vocab++ : -1;
+        if (used[c]) t.chars += (char)c;
+    }
     size_t split = (size_t)(0.9 * s.size());
     for (size_t i = 0; i < s.size(); i++) (i < split ? t.train : t.val).push_back(id[(unsigned char)s[i]]);
     return t;
@@ -257,8 +263,9 @@ struct Model {
         fprintf(stderr, "no tensor %s\n", name);
         exit(1);
     }
-    // random.seed(0), then each tensor in turn, in double
-    std::vector<double> init() const {
+    // random.seed(0), then each tensor in turn, in double. rest gets the generator as it is
+    // afterwards: train_gpt.py's generate draws from there, nothing else uses it in between
+    std::vector<double> init(PyRandom *rest = nullptr) const {
         PyRandom rng(0);
         std::vector<double> w(total);
         for (auto &x : t) {
@@ -268,6 +275,7 @@ struct Model {
                 v = x.init == 'g' ? rng.gauss(0.0, 1.0) : x.init == 'u' ? rng.uniform(-bound, bound) : x.init == '1' ? 1.0 : 0.0;
             }
         }
+        if (rest) *rest = rng;
         return w;
     }
 };
@@ -733,6 +741,67 @@ struct Run {
     float ms_per_step;
 };
 
+// ---- writing text ----
+
+// train_gpt.py's generate: the model reads the last T characters (fewer at first) and
+// macrograd's sample picks the next one from its scores at the last of them, with
+// temperature, from rng. the window goes in row 0 of a normal batch at positions 0 .. L-1;
+// attention is causal, so what's after it in the row doesn't change those scores. the
+// draw is sample's, on the CPU in double: the 65 probabilities laid end to end and the one
+// a uniform u lands in. with rope, macrograd keeps a cache of keys and values instead of
+// reading the window again, which with one layer is the same computation
+std::string generate(Gpt &gpt, const Text &text, PyRandom &rng, const std::string &prompt, int length,
+                     double temperature, double *ms) {
+    std::vector<int> ids;
+    for (char c : prompt) ids.push_back((int)text.chars.find(c));
+    int *d_in, *d_tg;
+    CUDA_CHECK(cudaMalloc(&d_in, N * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_tg, N * sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_tg, 0, N * sizeof(int)));
+    int V = text.vocab;
+    std::vector<int> in(N, 0);
+    std::vector<float> scores(V);
+    std::vector<double> p(V);
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventRecord(start));
+    for (int n = 0; n < length; n++) {
+        int L = std::min<int>(T, ids.size());
+        for (int t = 0; t < L; t++) in[t] = ids[ids.size() - L + t];
+        CUDA_CHECK(cudaMemcpy(d_in, in.data(), N * sizeof(int), cudaMemcpyHostToDevice));
+        gpt.forward(d_in, d_tg);
+        CUDA_CHECK(cudaMemcpy(scores.data(), gpt.logits + (size_t)(L - 1) * V, V * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        // softmax(z / temperature), then the draw
+        double m = -INFINITY, total = 0.0;
+        for (int i = 0; i < V; i++) m = std::max(m, scores[i] / temperature);
+        for (int i = 0; i < V; i++) total += (p[i] = exp(scores[i] / temperature - m));
+        for (int i = 0; i < V; i++) p[i] /= total;
+        double u = rng.random(), end = 0.0;
+        int pick = -1;
+        for (int i = 0; i < V && pick < 0; i++) {
+            end += p[i];
+            if (u < end) pick = i;
+        }
+        if (pick < 0) {
+            for (int i = 0; i < V; i++)
+                if (p[i] > 0) pick = i;
+        }
+        ids.push_back(pick);
+    }
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    float elapsed;
+    CUDA_CHECK(cudaEventElapsedTime(&elapsed, start, stop));
+    *ms = elapsed;
+    CUDA_CHECK(cudaFree(d_in));
+    CUDA_CHECK(cudaFree(d_tg));
+    std::string out;
+    for (int id : ids) out += text.chars[id];
+    return out;
+}
+
 // trains for STEPS steps, with plain launches or (after a plain first step, which makes the
 // scratch buffers the kernels allocate on first use) with each step replayed from a graph
 Run run(const Text &text, const Model &model, bool graph) {
@@ -751,7 +820,8 @@ Run run(const Text &text, const Model &model, bool graph) {
     CUDA_CHECK(cudaMalloc(&cur_ids, N * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&cur_tg, N * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_step, sizeof(int)));
-    Gpt gpt(model, text.vocab, model.init());
+    PyRandom gen_rng(0);
+    Gpt gpt(model, text.vocab, model.init(&gen_rng));
     float *losses = alloc(STEPS);
 
     std::vector<opt::AdamConsts> consts(STEPS);
@@ -823,6 +893,11 @@ Run run(const Text &text, const Model &model, bool graph) {
         }
     }
     printf("%.3f ms per training step\n", train_ms / STEPS);
+    if (graph) {
+        double ms;
+        std::string written = generate(gpt, text, gen_rng, "ROMEO:\n", 300, 0.8, &ms);
+        printf("\n%s\n\n300 characters in %.1f ms\n", written.c_str(), ms);
+    }
     Run r{std::vector<float>(STEPS), train_ms / STEPS};
     CUDA_CHECK(cudaMemcpy(r.losses.data(), losses, STEPS * sizeof(float), cudaMemcpyDeviceToHost));
     if (exec) {
