@@ -697,6 +697,29 @@ With attention in one launch, a `train_gpt` step is about 80 GPU operations in u
 
 (plain launches took 0.383 to 0.433 ms in different runs; the graph took 0.366 both times.) The graph saves about 15%. Its losses weren't the same to the bit at first. The AdamW update in the graph runs in its own kernel, and the compiler fused a multiply and an add into one fma there but not in `optim.cu`'s kernel, the same thing that happened in the fused MNIST step. `adamw_one` in `optim.cu` now rounds each multiply and add on its own with the `_rn` intrinsics, and both kernels call it.
 
+### Char GPT: where a step's time goes
+
+`./build/train_gpt --breakdown` records a CUDA event at the start of each part of a step, with plain launches, and adds up the time to the next event over 200 steps (after 10 to warm up). Parts with the same name add up together, forward and backward:
+
+| Part (forward and backward) | µs per step | Share |
+|---|---|---|
+| q, k, v linear | 119.6 | 23% |
+| gate and up linear | 86.1 | 16% |
+| attention | 53.6 | 10% |
+| down linear and residual | 49.9 | 9% |
+| head linear | 45.8 | 9% |
+| out linear and residual | 45.4 | 9% |
+| rms norm (3 of them) | 41.2 | 8% |
+| embedding | 31.0 | 6% |
+| heads apart and together, rope | 27.7 | 5% |
+| cross entropy | 13.3 | 2% |
+| swiglu gate | 7.4 | 1% |
+| zero the gradients | 5.4 | 1% |
+| adamw | 4.1 | 1% |
+| sum | 530.5 | |
+
+A step without the events took 491.9 µs in the same run (a second run: 472.7 summed, 443.8 without events). The five linear layers are 65% of the step. Each is a matmul of 128 rows by 32 to 96 columns, a few hundred thousand multiply-adds, which the GPU does in far less time than it takes to start a kernel. Each layer is one launch forward and four backward: `dx`, `dW` split along its 128 rows into 4 parts and the add of the parts, and the column sum for `db`. So the time goes on the number of launches, and the next step would be fewer of them: one linear layer for `q`, `k` and `v` together (a 32 x 96 weight) and one for gate and up, or `dW` and `db` from one kernel. The embedding's backward is the sorted one from `embedding.cu`, five launches for 128 ids, where the atomic one is one launch.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
