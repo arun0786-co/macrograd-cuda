@@ -2,10 +2,12 @@
 # GPT (train_gpt.py with POSITIONS = "rope", NORM = "rms", MLP = "swiglu") on its first
 # training steps. needs macrograd next to this repo, or its path, and its tiny shakespeare
 # file (datasets/tinyshakespeare.txt there, downloaded by its train_gpt.py):
-#   python3 tests/make_gpt_fixture.py [path/to/macrograd] [--defaults]
+#   python3 tests/make_gpt_fixture.py [path/to/macrograd] [--defaults] [--layers n]
 #
 # --defaults does the same for train_gpt.py's own defaults (learned positions, layer norm,
-# gelu MLP) and writes tests/gpt_defaults_macrograd.txt instead.
+# gelu MLP) and writes tests/gpt_defaults_macrograd.txt instead. --layers n stacks n
+# LLaMA-style blocks and writes tests/gpt_<n>layers_macrograd.txt, the blocks' tensors
+# named 0.wq, 1.wq and so on.
 #
 # the model is built the way train_gpt.py builds it, after random.seed(0), so the weights
 # are the ones a run of train_gpt.py starts from. the CUDA side makes the same weights and
@@ -22,8 +24,12 @@ import random
 import sys
 
 here = os.path.dirname(os.path.abspath(__file__))
-defaults = "--defaults" in sys.argv[1:]
-paths = [a for a in sys.argv[1:] if a != "--defaults"]
+args = sys.argv[1:]
+defaults = "--defaults" in args
+layers = int(args[args.index("--layers") + 1]) if "--layers" in args else 1
+if defaults and layers != 1:
+    sys.exit("--defaults is for one layer")
+paths = [a for k, a in enumerate(args) if a not in ("--defaults", "--layers") and (k == 0 or args[k - 1] != "--layers")]
 root = paths[0] if paths else os.path.join(here, "..", "..", "macrograd")
 sys.path.insert(0, root)
 from engine import tensor
@@ -46,24 +52,25 @@ val_data = [ids[c] for c in text[split:]]
 tok = embedding(len(chars), DIM)
 if defaults:
     pos = embedding(CONTEXT, DIM)
-    block = transformer_block(DIM, HEADS)
+    blocks = [transformer_block(DIM, HEADS)]
     ln = layer_norm(DIM)
 else:
-    block = transformer_block(DIM, HEADS, norm="rms", mlp="swiglu", rope=True)
+    blocks = [transformer_block(DIM, HEADS, norm="rms", mlp="swiglu", rope=True) for _ in range(layers)]
     ln = rms_norm(DIM)
 head = linear(DIM, len(chars))
-a, m = block.attn, block.mlp
-attn = [("wq", a.q_proj.w), ("bq", a.q_proj.b), ("wk", a.k_proj.w), ("bk", a.k_proj.b),
-        ("wv", a.v_proj.w), ("bv", a.v_proj.b), ("wo", a.out_proj.w), ("bo", a.out_proj.b)]
-if defaults:
-    named = ([("tok", tok.weight), ("pos", pos.weight), ("ln1", block.ln1.gamma), ("ln1b", block.ln1.beta)] + attn
-             + [("ln2", block.ln2.gamma), ("ln2b", block.ln2.beta), ("w1", m.layers[0].w), ("b1", m.layers[0].b),
-                ("w2", m.layers[1].w), ("b2", m.layers[1].b), ("lnf", ln.gamma), ("lnfb", ln.beta),
-                ("wh", head.w), ("bh", head.b)])
-else:
-    named = ([("tok", tok.weight), ("ln1", block.ln1.gamma)] + attn
-             + [("ln2", block.ln2.gamma), ("wg", m.gate.w), ("bg", m.gate.b), ("wu", m.up.w), ("bu", m.up.b),
-                ("wd", m.down.w), ("bd", m.down.b), ("lnf", ln.gamma), ("wh", head.w), ("bh", head.b)])
+named = [("tok", tok.weight)] + ([("pos", pos.weight)] if defaults else [])
+for l, block in enumerate(blocks):
+    a, m = block.attn, block.mlp
+    tensors = [("ln1", block.ln1.gamma)] + ([("ln1b", block.ln1.beta)] if defaults else []) + [
+        ("wq", a.q_proj.w), ("bq", a.q_proj.b), ("wk", a.k_proj.w), ("bk", a.k_proj.b),
+        ("wv", a.v_proj.w), ("bv", a.v_proj.b), ("wo", a.out_proj.w), ("bo", a.out_proj.b), ("ln2", block.ln2.gamma)]
+    if defaults:
+        tensors += [("ln2b", block.ln2.beta), ("w1", m.layers[0].w), ("b1", m.layers[0].b),
+                    ("w2", m.layers[1].w), ("b2", m.layers[1].b)]
+    else:
+        tensors += [("wg", m.gate.w), ("bg", m.gate.b), ("wu", m.up.w), ("bu", m.up.b), ("wd", m.down.w), ("bd", m.down.b)]
+    named += [(name if layers == 1 else f"{l}.{name}", t) for name, t in tensors]
+named += [("lnf", ln.gamma)] + ([("lnfb", ln.beta)] if defaults else []) + [("wh", head.w), ("bh", head.b)]
 params = [p for _, p in named]
 
 
@@ -71,7 +78,8 @@ def model(inputs):
     x = tok(tensor(inputs))
     if defaults:
         x = x + pos(tensor(list(range(CONTEXT))))
-    x = block(x, True)
+    for block in blocks:
+        x = block(x, True)
     return head(ln(x))
 
 
@@ -112,7 +120,7 @@ for step in range(1, STEPS + 1):
     lines.append(f"step {step} {loss.data[0]:.17g}")
     print(f"step {step}: loss {loss.data[0]:.6f}")
 
-name = "gpt_defaults_macrograd.txt" if defaults else "gpt_macrograd.txt"
+name = "gpt_defaults_macrograd.txt" if defaults else "gpt_macrograd.txt" if layers == 1 else f"gpt_{layers}layers_macrograd.txt"
 with open(os.path.join(here, name), "w") as f:
     f.write("\n".join(lines) + "\n")
 print(f"wrote {len(lines)} lines to tests/{name}")
