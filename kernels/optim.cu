@@ -57,15 +57,26 @@ struct AdamConsts {
     float lr, beta1, one_minus_beta1, beta2, one_minus_beta2, eps, shrink, correct1, correct2;
 };
 
+// one weight's update, also used by kernels elsewhere that get k some other way. each
+// multiply and add is rounded on its own (the _rn intrinsics): the compiler may otherwise
+// fuse a multiply and the add after it into one fma, rounded once, and whether it does
+// depends on the kernel around it, so the same update in another kernel could differ in
+// the last bit. gpt/train_gpt.cu's CUDA graph runs this in another kernel and has to match
+__device__ inline void adamw_one(size_t i, float *w, const float *grad, float *m, float *v, const AdamConsts &k) {
+    float g = grad[i];
+    float mi = __fadd_rn(__fmul_rn(k.beta1, m[i]), __fmul_rn(k.one_minus_beta1, g));
+    float vi = __fadd_rn(__fmul_rn(k.beta2, v[i]), __fmul_rn(__fmul_rn(k.one_minus_beta2, g), g));
+    m[i] = mi;
+    v[i] = vi;
+    float wi = __fmul_rn(w[i], k.shrink);
+    float step = __fdiv_rn(__fmul_rn(k.lr, __fmul_rn(mi, k.correct1)),
+                           __fadd_rn(__fsqrt_rn(__fmul_rn(vi, k.correct2)), k.eps));
+    w[i] = __fsub_rn(wi, step);
+}
+
 __global__ void adamw_step(float *w, const float *grad, float *m, float *v, AdamConsts k, size_t n) {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-        float g = grad[i];
-        float mi = k.beta1 * m[i] + k.one_minus_beta1 * g;
-        float vi = k.beta2 * v[i] + k.one_minus_beta2 * g * g;
-        m[i] = mi;
-        v[i] = vi;
-        float wi = w[i] * k.shrink;
-        w[i] = wi - k.lr * (mi * k.correct1) / (sqrtf(vi * k.correct2) + k.eps);
+        adamw_one(i, w, grad, m, v, k);
     }
 }
 
@@ -95,11 +106,13 @@ struct AdamW {
         t++;
         launch(w, grad, m, v, n);
     }
+    AdamConsts consts() const {
+        return {(float)lr, (float)beta1, (float)(1.0 - beta1), (float)beta2, (float)(1.0 - beta2), (float)eps,
+                (float)(1.0 - lr * weight_decay), (float)(1.0 / (1.0 - pow(beta1, t))),
+                (float)(1.0 / (1.0 - pow(beta2, t)))};
+    }
     void launch(float *w, const float *grad, float *m, float *v, size_t n) const {
-        AdamConsts k = {(float)lr, (float)beta1, (float)(1.0 - beta1), (float)beta2, (float)(1.0 - beta2),
-                        (float)eps, (float)(1.0 - lr * weight_decay), (float)(1.0 / (1.0 - pow(beta1, t))),
-                        (float)(1.0 / (1.0 - pow(beta2, t)))};
-        adamw_step<<<blocks_for(n), THREADS>>>(w, grad, m, v, k, n);
+        adamw_step<<<blocks_for(n), THREADS>>>(w, grad, m, v, consts(), n);
     }
 };
 
