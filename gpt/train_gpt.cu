@@ -27,6 +27,8 @@
 //   ./build/train_gpt --check   checks the batches, the starting weights, the first step's
 //                               gradients and the first 10 losses against macrograd's
 //                               (tests/gpt_macrograd.txt, from tests/make_gpt_fixture.py)
+//   --naive-attention           uses the per-head matmuls of attention.cu and
+//                               attention_backward.cu instead of attention_small.cu
 //
 // needs data/tinyshakespeare.txt (macrograd's datasets/tinyshakespeare.txt, or
 // https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt).
@@ -57,9 +59,10 @@ namespace rms {
 namespace rp {
 #include "../kernels/rope.cu"
 }
-namespace attb {
-#include "../kernels/attention_backward.cu"
+namespace small {
+#include "../kernels/attention_small.cu"
 }
+namespace attb = small::ab;
 namespace sw {
 #include "../kernels/swiglu.cu"
 }
@@ -70,6 +73,9 @@ namespace opt {
 #include "../kernels/optim.cu"
 }
 namespace lin = attb::naive::lin;
+
+// --naive-attention uses attention.cu's and attention_backward.cu's per-head matmuls instead
+bool g_naive_attention = false;
 
 const int T = 16, D = 32, H = 4, HD = D / H, F = 8 * D / 3, B = 8, N = B * T;
 const int STEPS = 1500, VAL_BATCHES = 16, CHECK_STEPS = 10;
@@ -331,7 +337,11 @@ struct Gpt {
         split_heads(q, qh), split_heads(k, kh), split_heads(v, vh);
         rp::rope_forward(qh, qr, rope, (size_t)B * H * T, T, HD);
         rp::rope_forward(kh, kr, rope, (size_t)B * H * T, T, HD);
-        attb::naive::attention_naive(qr, kr, vh, S, att, B * H, T, T, HD, HD, true);
+        if (g_naive_attention) {
+            attb::naive::attention_naive(qr, kr, vh, S, att, B * H, T, T, HD, HD, true);
+        } else {
+            small::attention_small(qr, kr, vh, nullptr, att, B * H, T, T, HD, HD, true);
+        }
         merge_heads(att, o);
         // x1 = x0 + o @ Wo + bo: the matmul adds into a copy of x0
         CUDA_CHECK(cudaMemcpyAsync(x1, x0, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -365,7 +375,11 @@ struct Gpt {
         CUDA_CHECK(cudaMemcpyAsync(dx0, dx1, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
         lin::linear_backward(o, W("wo"), dx1, dO, dW("wo"), dW("bo"), N, D, D);
         split_heads(dO, datt);
-        attb::attention_backward(qr, kr, vh, datt, dqr, dkr, dvh, P, dP, scratch, B * H, T, T, HD, HD, true);
+        if (g_naive_attention) {
+            attb::attention_backward(qr, kr, vh, datt, dqr, dkr, dvh, P, dP, scratch, B * H, T, T, HD, HD, true);
+        } else {
+            small::attention_small_backward(qr, kr, vh, datt, dqr, dkr, dvh, B * H, T, T, HD, HD, true);
+        }
         rp::rope_backward(dqr, dqh, rope, (size_t)B * H * T, T, HD);
         rp::rope_backward(dkr, dkh, rope, (size_t)B * H * T, T, HD);
         merge_heads(dqh, dq), merge_heads(dkh, dk), merge_heads(dvh, dv);
@@ -564,7 +578,12 @@ int train(const Text &text, const Model &model) {
 }
 
 int main(int argc, char **argv) {
-    bool checking = argc > 1 && !strcmp(argv[1], "--check");
+    bool checking = false;
+    for (int i = 1; i < argc; i++) {
+        checking = checking || !strcmp(argv[i], "--check");
+        g_naive_attention = g_naive_attention || !strcmp(argv[i], "--naive-attention");
+    }
+    printf("attention: %s\n", g_naive_attention ? "naive, per head" : "attention_small, all heads at once");
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     printf("gpu: %s, %d SMs\n", prop.name, prop.multiProcessorCount);
