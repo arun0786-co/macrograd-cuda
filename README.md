@@ -684,6 +684,19 @@ A training step takes 1.69 ms on the GPU and 514 ms in macrograd, 304 times as l
 
 All 9 deliberate bugs I put into copies of the file fail the test. One got through at first: a backward that loaded only part of `v` still passed, because the forward launched just before it had left the right values in the same spot of shared memory. The test now fills shared memory with nan before every launch.
 
+### Char GPT: a CUDA graph for the step
+
+With attention in one launch, a `train_gpt` step is about 80 GPU operations in under half a millisecond, so the CPU's few microseconds per launch start to matter. The trainer now records steps 2 to 1500 as a CUDA graph, as `mnist/train_mlp.cu` does. A graph replays the same arguments every time, so the step number lives on the GPU. A kernel copies that step's batch into fixed buffers, the AdamW update reads its constants from a table of all 1500 steps, and a one-thread kernel saves the loss and moves the step on. It builds with `--default-stream per-thread`.
+
+`./build/train_gpt` trains twice, with plain launches and with the graph, and checks that all 1500 losses come out the same to the bit:
+
+| | ms per step | Val loss at 1500 |
+|---|---|---|
+| plain launches | 0.433 | 2.109 |
+| CUDA graph | 0.366 | 2.109 |
+
+(plain launches took 0.383 to 0.433 ms in different runs; the graph took 0.366 both times.) The graph saves about 15%. Its losses weren't the same to the bit at first. The AdamW update in the graph runs in its own kernel, and the compiler fused a multiply and an add into one fma there but not in `optim.cu`'s kernel, the same thing that happened in the fused MNIST step. `adamw_one` in `optim.cu` now rounds each multiply and add on its own with the `_rn` intrinsics, and both kernels call it.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
