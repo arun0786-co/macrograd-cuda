@@ -2,7 +2,10 @@
 # GPT (train_gpt.py with POSITIONS = "rope", NORM = "rms", MLP = "swiglu") on its first
 # training steps. needs macrograd next to this repo, or its path, and its tiny shakespeare
 # file (datasets/tinyshakespeare.txt there, downloaded by its train_gpt.py):
-#   python3 tests/make_gpt_fixture.py [path/to/macrograd]
+#   python3 tests/make_gpt_fixture.py [path/to/macrograd] [--defaults]
+#
+# --defaults does the same for train_gpt.py's own defaults (learned positions, layer norm,
+# gelu MLP) and writes tests/gpt_defaults_macrograd.txt instead.
 #
 # the model is built the way train_gpt.py builds it, after random.seed(0), so the weights
 # are the ones a run of train_gpt.py starts from. the CUDA side makes the same weights and
@@ -19,10 +22,12 @@ import random
 import sys
 
 here = os.path.dirname(os.path.abspath(__file__))
-root = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "..", "..", "macrograd")
+defaults = "--defaults" in sys.argv[1:]
+paths = [a for a in sys.argv[1:] if a != "--defaults"]
+root = paths[0] if paths else os.path.join(here, "..", "..", "macrograd")
 sys.path.insert(0, root)
 from engine import tensor
-from nn import embedding, transformer_block, rms_norm, linear
+from nn import embedding, transformer_block, rms_norm, layer_norm, linear
 from optim import AdamW, CosineAnnealingLR
 
 CONTEXT, DIM, HEADS, BATCH, STEPS, TOTAL_STEPS = 16, 32, 4, 8, 10, 1500
@@ -36,22 +41,36 @@ ids = {c: i for i, c in enumerate(chars)}
 train_data = [ids[c] for c in text[:split]]
 val_data = [ids[c] for c in text[split:]]
 
-# char_gpt.__init__ with positions="rope", norm="rms", mlp="swiglu", one layer
+# char_gpt.__init__, one layer: with positions="rope", norm="rms", mlp="swiglu", or with
+# --defaults positions="learned", norm="layer", mlp="gelu"
 tok = embedding(len(chars), DIM)
-block = transformer_block(DIM, HEADS, norm="rms", mlp="swiglu", rope=True)
-ln = rms_norm(DIM)
+if defaults:
+    pos = embedding(CONTEXT, DIM)
+    block = transformer_block(DIM, HEADS)
+    ln = layer_norm(DIM)
+else:
+    block = transformer_block(DIM, HEADS, norm="rms", mlp="swiglu", rope=True)
+    ln = rms_norm(DIM)
 head = linear(DIM, len(chars))
 a, m = block.attn, block.mlp
-named = [("tok", tok.weight), ("ln1", block.ln1.gamma),
-         ("wq", a.q_proj.w), ("bq", a.q_proj.b), ("wk", a.k_proj.w), ("bk", a.k_proj.b),
-         ("wv", a.v_proj.w), ("bv", a.v_proj.b), ("wo", a.out_proj.w), ("bo", a.out_proj.b),
-         ("ln2", block.ln2.gamma), ("wg", m.gate.w), ("bg", m.gate.b), ("wu", m.up.w), ("bu", m.up.b),
-         ("wd", m.down.w), ("bd", m.down.b), ("lnf", ln.gamma), ("wh", head.w), ("bh", head.b)]
+attn = [("wq", a.q_proj.w), ("bq", a.q_proj.b), ("wk", a.k_proj.w), ("bk", a.k_proj.b),
+        ("wv", a.v_proj.w), ("bv", a.v_proj.b), ("wo", a.out_proj.w), ("bo", a.out_proj.b)]
+if defaults:
+    named = ([("tok", tok.weight), ("pos", pos.weight), ("ln1", block.ln1.gamma), ("ln1b", block.ln1.beta)] + attn
+             + [("ln2", block.ln2.gamma), ("ln2b", block.ln2.beta), ("w1", m.layers[0].w), ("b1", m.layers[0].b),
+                ("w2", m.layers[1].w), ("b2", m.layers[1].b), ("lnf", ln.gamma), ("lnfb", ln.beta),
+                ("wh", head.w), ("bh", head.b)])
+else:
+    named = ([("tok", tok.weight), ("ln1", block.ln1.gamma)] + attn
+             + [("ln2", block.ln2.gamma), ("wg", m.gate.w), ("bg", m.gate.b), ("wu", m.up.w), ("bu", m.up.b),
+                ("wd", m.down.w), ("bd", m.down.b), ("lnf", ln.gamma), ("wh", head.w), ("bh", head.b)])
 params = [p for _, p in named]
 
 
 def model(inputs):
     x = tok(tensor(inputs))
+    if defaults:
+        x = x + pos(tensor(list(range(CONTEXT))))
     x = block(x, True)
     return head(ln(x))
 
@@ -93,6 +112,7 @@ for step in range(1, STEPS + 1):
     lines.append(f"step {step} {loss.data[0]:.17g}")
     print(f"step {step}: loss {loss.data[0]:.6f}")
 
-with open(os.path.join(here, "gpt_macrograd.txt"), "w") as f:
+name = "gpt_defaults_macrograd.txt" if defaults else "gpt_macrograd.txt"
+with open(os.path.join(here, name), "w") as f:
     f.write("\n".join(lines) + "\n")
-print(f"wrote {len(lines)} lines to tests/gpt_macrograd.txt")
+print(f"wrote {len(lines)} lines to tests/{name}")
