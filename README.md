@@ -751,6 +751,24 @@ The full run prints the same numbers as macrograd's, to the 3 decimals they prin
 
 A step takes 0.392 ms with plain launches and 0.331 ms with the graph (the graph's 1500 losses match plain launches to the bit), against 521 ms in macrograd. All 7 deliberate bugs I put into the new parts fail the check: no positions, the positions' gradient from one example only, gelu's slope taken at its output, gamma used as beta, the MLP's residual gradient missing, rope applied anyway, and the wrong inner size in the MLP's second matmul.
 
+### Char GPT: writing text
+
+After training, `./build/train_gpt` writes 300 characters after `ROMEO:`, as `train_gpt.py` does, temperature 0.8. The model reads the last 16 characters (fewer at first) on the GPU. The window goes in the first row of a normal batch at positions 0 to L-1, and attention is causal, so whatever follows it in the row doesn't change the scores at its last position. The draw is macrograd's `sample`, done on the CPU in double: the 65 probabilities laid end to end and the one a uniform number lands in. The uniform numbers come from the program's copy of Python's `random`, carried on from where making the weights left it, which is where `train_gpt.py`'s draws come from too.
+
+For both models the 300 characters are the same as the ones macrograd's run wrote, every one of them. The LLaMA-style model:
+
+```text
+ROMEO:
+As hat ot so of han the
+The in thing the cond no abe cake your en the faried wers with a ofess to him larrentives thour whonce
+lones prind him
+he stake ning wowhid,
+Eret shour not mither man; bhuch of Heal! upect louth our it theeat's and with not liven to com ther
+In welt ifd, prit woull the lord e
+```
+
+The GPU's weights are floats and macrograd's doubles, so after 1500 steps the probabilities differ a little, and a draw that lands right on a boundary between two characters could go the other way and change the rest of the text. In these 600 draws none did. Writing takes 39.0 ms (LLaMA-style) and 35.6 ms (defaults) for 300 characters, about 0.12 ms each, mostly waiting for each character's scores to come back to the CPU. macrograd's readme gives 0.9 s with its cache and 10.6 s without.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
