@@ -720,6 +720,18 @@ With attention in one launch, a `train_gpt` step is about 80 GPU operations in u
 
 A step without the events took 491.9 µs in the same run (a second run: 472.7 summed, 443.8 without events). The five linear layers are 65% of the step. Each is a matmul of 128 rows by 32 to 96 columns, a few hundred thousand multiply-adds, which the GPU does in far less time than it takes to start a kernel. Each layer is one launch forward and four backward: `dx`, `dW` split along its 128 rows into 4 parts and the add of the parts, and the column sum for `db`. So the time goes on the number of launches, and the next step would be fewer of them: one linear layer for `q`, `k` and `v` together (a 32 x 96 weight) and one for gate and up, or `dW` and `db` from one kernel. The embedding's backward is the sorted one from `embedding.cu`, five launches for 128 ids, where the atomic one is one launch.
 
+### Gradient clipping
+
+`kernels/clip_grad_norm.cu` is macrograd's `clip_grad_norm`: all gradients as one vector, and if its length is over `max_norm`, every value is scaled by `max_norm / |g|`. It's three launches with no wait for the CPU, so it can go in a CUDA graph. First 224 blocks each add up the squares of a fixed stretch, then one block adds those in a fixed order and writes `|g|` and the scale, then every value is multiplied by the scale (with a scale of 1 the threads return without writing). The stretches and the order don't change, so neither does the answer. The squares are added in double, which leaves only the rounding of `|g|` and the scale to float.
+
+- Against macrograd, clipped and not: within 8.0e-8.
+- 8 sizes from 1 to 2^24 + 3, with values from 1e-12 to 3000, clipped and not, against the CPU in double: `|g|` and every value within 4.5e-8 of their size. The test holds them to 1.5e-7, which is what float rounding leaves. With nothing to clip, the values come back untouched to the bit.
+- The same bits on every run.
+
+On 2^24 values, clipping takes 0.629 ms (320 GB/s at 12 bytes a value: `g` read twice and written once), and finding that nothing needs clipping takes 0.243 ms (277 GB/s at 4 bytes).
+
+All 9 deliberate bugs I put into copies of the file fail the test. One got through at first: adding the squares in float only moved `|g|` by about 1e-7, inside the first tolerance of 1e-6, so the tolerance is now the 1.5e-7 that rounding allows. The first timing was wrong too: after the first call the gradients were already short enough, so the timed calls didn't clip. Now each call halves the norm.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
