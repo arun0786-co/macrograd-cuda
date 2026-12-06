@@ -30,6 +30,8 @@
 //                               gradients and the first 10 losses against macrograd's
 //                               (tests/gpt_macrograd.txt, from tests/make_gpt_fixture.py)
 //   ./build/train_gpt --breakdown   the GPU time of each part of a step
+//   --defaults                  train_gpt.py's default model instead: learned positions,
+//                               layer norm and a gelu MLP (tests/gpt_defaults_macrograd.txt)
 //   --naive-attention           uses the per-head matmuls of attention.cu and
 //                               attention_backward.cu instead of attention_small.cu
 //
@@ -66,6 +68,9 @@ namespace rms {
 namespace rp {
 #include "../kernels/rope.cu"
 }
+namespace lnorm {
+#include "../kernels/layer_norm.cu"
+}
 namespace small {
 #include "../kernels/attention_small.cu"
 }
@@ -83,8 +88,12 @@ namespace lin = attb::naive::lin;
 
 // --naive-attention uses attention.cu's and attention_backward.cu's per-head matmuls instead
 bool g_naive_attention = false;
+// --defaults trains train_gpt.py's default model instead of the LLaMA-style one: learned
+// positions added to the input, layer norm, and a gelu MLP 4 * D wide
+bool g_llama = true;
 
-const int T = 16, D = 32, H = 4, HD = D / H, F = 8 * D / 3, B = 8, N = B * T;
+// F is swiglu's hidden size, HID the gelu MLP's, FH the bigger of the two for the buffers
+const int T = 16, D = 32, H = 4, HD = D / H, F = 8 * D / 3, HID = 4 * D, FH = F > HID ? F : HID, B = 8, N = B * T;
 const int STEPS = 1500, VAL_BATCHES = 16, CHECK_STEPS = 10;
 const double LR = 0.01, WEIGHT_DECAY = 0.01;
 const int THREADS = 256;
@@ -221,16 +230,25 @@ struct Model {
     }
     explicit Model(int V) {
         add("tok", V, D, 'g');
+        if (!g_llama) add("pos", T, D, 'g');
         add("ln1", 1, D, '1');
+        if (!g_llama) add("ln1b", 1, D, '0');
         add("wq", D, D, 'u'), add("bq", 1, D, '0');
         add("wk", D, D, 'u'), add("bk", 1, D, '0');
         add("wv", D, D, 'u'), add("bv", 1, D, '0');
         add("wo", D, D, 'u'), add("bo", 1, D, '0');
         add("ln2", 1, D, '1');
-        add("wg", D, F, 'u'), add("bg", 1, F, '0');
-        add("wu", D, F, 'u'), add("bu", 1, F, '0');
-        add("wd", F, D, 'u'), add("bd", 1, D, '0');
+        if (g_llama) {
+            add("wg", D, F, 'u'), add("bg", 1, F, '0');
+            add("wu", D, F, 'u'), add("bu", 1, F, '0');
+            add("wd", F, D, 'u'), add("bd", 1, D, '0');
+        } else {
+            add("ln2b", 1, D, '0');
+            add("w1", D, HID, 'u'), add("b1", 1, HID, '0');
+            add("w2", HID, D, 'u'), add("b2", 1, D, '0');
+        }
         add("lnf", 1, D, '1');
+        if (!g_llama) add("lnfb", 1, D, '0');
         add("wh", D, V, 'u'), add("bh", 1, V, '0');
     }
     const Tensor &operator[](const char *name) const {
@@ -269,6 +287,24 @@ __global__ void heads_kernel(const float *in, float *out) {
         out[j] = in[i];
     } else {
         out[i] = in[j];
+    }
+}
+
+// the default model's learned positions: row n of x gets pos[n % T] added, and backward
+// adds up each position's rows over the batch, in a fixed order
+__global__ void add_positions(float *x, const float *pos) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N * D) {
+        x[i] += pos[i % (T * D)];
+    }
+}
+
+__global__ void positions_backward(const float *dx, float *dpos) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < T * D) {
+        float s = 0.0f;
+        for (int b = 0; b < B; b++) s += dx[b * T * D + i];
+        dpos[i] += s;
     }
 }
 
@@ -332,6 +368,7 @@ struct Gpt {
     float *dW(const char *name) const { return dw + m[name].offset; }
     float2 *rope;
     // activations, N rows each, and what the backward needs of them
+    float *mean1, *mean2, *mean3;  // layer norm's, for the default model
     float *x0, *h1, *r1, *q, *k, *v, *qh, *kh, *vh, *qr, *kr, *S, *att, *o, *x1, *h2, *r2, *gp, *up, *s, *x2, *h3,
         *r3, *logits, *row_loss, *loss, *one;
     float2 *stats;
@@ -357,14 +394,15 @@ struct Gpt {
         float **nd[] = {&x0, &h1, &q, &k, &v, &qh, &kh, &vh, &qr, &kr, &att, &o, &x1, &h2, &x2, &h3};
         for (auto p : nd) *p = alloc(N * D);
         float **nf[] = {&gp, &up, &s};
-        for (auto p : nf) *p = alloc((size_t)N * F);
+        for (auto p : nf) *p = alloc((size_t)N * FH);
+        mean1 = alloc(N), mean2 = alloc(N), mean3 = alloc(N);
         r1 = alloc(N), r2 = alloc(N), r3 = alloc(N), logits = alloc((size_t)N * V), row_loss = alloc(N);
         S = alloc((size_t)B * H * T * T), loss = alloc(1), one = alloc(1);
         CUDA_CHECK(cudaMalloc(&stats, N * sizeof(float2)));
         float h_one = 1.0f;
         CUDA_CHECK(cudaMemcpy(one, &h_one, sizeof(float), cudaMemcpyHostToDevice));
         // the gradients that get added into, one after another in g
-        size_t sizes[] = {(size_t)N * V, N * D, N * D, (size_t)N * F, (size_t)N * F, (size_t)N * F, N * D,
+        size_t sizes[] = {(size_t)N * V, N * D, N * D, (size_t)N * FH, (size_t)N * FH, (size_t)N * FH, N * D,
                           N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D, N * D,
                           (size_t)B * H * T * T, (size_t)B * H * T * T, N * D};
         float **gs[] = {&dlogits, &dh3, &dx2, &ds, &dgp, &dup, &dh2, &dx1, &dO, &datt, &dqr, &dkr, &dqh, &dkh,
@@ -376,25 +414,51 @@ struct Gpt {
         for (int i = 0; i < 23; i++) *gs[i] = g + at, at += sizes[i];
     }
 
+    // rms norm with gamma name, or layer norm with gamma name and beta name + "b"
+    void norm_forward(const float *x, const char *name, float *y, float *mean, float *rstd) {
+        if (g_llama) {
+            rms::rms_norm_forward(x, W(name), y, rstd, N, D);
+        } else {
+            lnorm::layer_norm_forward(x, W(name), W((std::string(name) + "b").c_str()), y, mean, rstd, N, D);
+        }
+    }
+    void norm_backward(const float *x, const char *name, const float *dy, const float *mean, const float *rstd,
+                       float *dx) {
+        if (g_llama) {
+            rms::rms_norm_backward(x, W(name), dy, rstd, dx, dW(name), N, D);
+        } else {
+            lnorm::layer_norm_backward(x, W(name), dy, mean, rstd, dx, dW(name), dW((std::string(name) + "b").c_str()),
+                                       N, D);
+        }
+    }
+    static int blocks(size_t n) { return (int)((n + THREADS - 1) / THREADS); }
+
     // the loss of one batch into *loss; ids and targets on the GPU
     void forward(const int *ids, const int *targets) {
         mark("embedding");
         emb::embedding_forward(W("tok"), ids, x0, V, D, N);
-        mark("rms norm");
-        rms::rms_norm_forward(x0, W("ln1"), h1, r1, N, D);
+        if (!g_llama) {
+            add_positions<<<blocks(N * D), THREADS>>>(x0, W("pos"));
+        }
+        mark("norm");
+        norm_forward(x0, "ln1", h1, mean1, r1);
         mark("q, k, v linear");
         lin::linear_forward(h1, W("wq"), W("bq"), q, N, D, D);
         lin::linear_forward(h1, W("wk"), W("bk"), k, N, D, D);
         lin::linear_forward(h1, W("wv"), W("bv"), v, N, D, D);
         mark("heads apart and together, rope");
         split_heads(q, qh), split_heads(k, kh), split_heads(v, vh);
-        rp::rope_forward(qh, qr, rope, (size_t)B * H * T, T, HD);
-        rp::rope_forward(kh, kr, rope, (size_t)B * H * T, T, HD);
+        // the default model has no rope: attention gets the heads as they are
+        const float *qa = g_llama ? qr : qh, *ka = g_llama ? kr : kh;
+        if (g_llama) {
+            rp::rope_forward(qh, qr, rope, (size_t)B * H * T, T, HD);
+            rp::rope_forward(kh, kr, rope, (size_t)B * H * T, T, HD);
+        }
         mark("attention");
         if (g_naive_attention) {
-            attb::naive::attention_naive(qr, kr, vh, S, att, B * H, T, T, HD, HD, true);
+            attb::naive::attention_naive(qa, ka, vh, S, att, B * H, T, T, HD, HD, true);
         } else {
-            small::attention_small(qr, kr, vh, nullptr, att, B * H, T, T, HD, HD, true);
+            small::attention_small(qa, ka, vh, nullptr, att, B * H, T, T, HD, HD, true);
         }
         mark("heads apart and together, rope");
         merge_heads(att, o);
@@ -402,18 +466,29 @@ struct Gpt {
         // x1 = x0 + o @ Wo + bo: the matmul adds into a copy of x0
         CUDA_CHECK(cudaMemcpyAsync(x1, x0, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
         lin::matmul<false, false>(o, W("wo"), x1, W("bo"), true, N, D, D);
-        mark("rms norm");
-        rms::rms_norm_forward(x1, W("ln2"), h2, r2, N, D);
-        mark("gate and up linear");
-        lin::linear_forward(h2, W("wg"), W("bg"), gp, N, D, F);
-        lin::linear_forward(h2, W("wu"), W("bu"), up, N, D, F);
-        mark("swiglu gate");
-        sw::swiglu_gate(gp, up, s, (size_t)N * F);
-        mark("down linear and residual");
-        CUDA_CHECK(cudaMemcpyAsync(x2, x1, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
-        lin::matmul<false, false>(s, W("wd"), x2, W("bd"), true, N, D, F);
-        mark("rms norm");
-        rms::rms_norm_forward(x2, W("lnf"), h3, r3, N, D);
+        mark("norm");
+        norm_forward(x1, "ln2", h2, mean2, r2);
+        if (g_llama) {
+            mark("gate and up linear");
+            lin::linear_forward(h2, W("wg"), W("bg"), gp, N, D, F);
+            lin::linear_forward(h2, W("wu"), W("bu"), up, N, D, F);
+            mark("swiglu gate");
+            sw::swiglu_gate(gp, up, s, (size_t)N * F);
+            mark("down linear and residual");
+            CUDA_CHECK(cudaMemcpyAsync(x2, x1, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
+            lin::matmul<false, false>(s, W("wd"), x2, W("bd"), true, N, D, F);
+        } else {
+            // x2 = x1 + gelu(h2 @ W1 + b1) @ W2 + b2
+            mark("mlp first linear");
+            lin::linear_forward(h2, W("w1"), W("b1"), gp, N, D, HID);
+            mark("gelu");
+            sw::ew::launch_forward<sw::ew::Gelu>(gp, nullptr, s, N * HID, blocks(N * HID));
+            mark("mlp second linear and residual");
+            CUDA_CHECK(cudaMemcpyAsync(x2, x1, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
+            lin::matmul<false, false>(s, W("w2"), x2, W("b2"), true, N, D, HID);
+        }
+        mark("norm");
+        norm_forward(x2, "lnf", h3, mean3, r3);
         mark("head linear");
         lin::linear_forward(h3, W("wh"), W("bh"), logits, N, D, V);
         mark("cross entropy");
@@ -429,19 +504,29 @@ struct Gpt {
         xent::cross_entropy_backward(logits, targets, stats, one, dlogits, N, V);
         mark("head linear");
         lin::linear_backward(h3, W("wh"), dlogits, dh3, dW("wh"), dW("bh"), N, D, V);
-        mark("rms norm");
-        rms::rms_norm_backward(x2, W("lnf"), dh3, r3, dx2, dW("lnf"), N, D);
-        mark("down linear and residual");
+        mark("norm");
+        norm_backward(x2, "lnf", dh3, mean3, r3, dx2);
         // x2 = x1 + mlp: dx2 goes to both, the mlp's output and x1
-        CUDA_CHECK(cudaMemcpyAsync(dx1, dx2, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
-        lin::linear_backward(s, W("wd"), dx2, ds, dW("wd"), dW("bd"), N, F, D);
-        mark("swiglu gate");
-        sw::swiglu_gate_backward(gp, up, ds, dgp, dup, (size_t)N * F);
-        mark("gate and up linear");
-        lin::linear_backward(h2, W("wg"), dgp, dh2, dW("wg"), dW("bg"), N, D, F);
-        lin::linear_backward(h2, W("wu"), dup, dh2, dW("wu"), dW("bu"), N, D, F);
-        mark("rms norm");
-        rms::rms_norm_backward(x1, W("ln2"), dh2, r2, dx1, dW("ln2"), N, D);
+        if (g_llama) {
+            mark("down linear and residual");
+            CUDA_CHECK(cudaMemcpyAsync(dx1, dx2, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
+            lin::linear_backward(s, W("wd"), dx2, ds, dW("wd"), dW("bd"), N, F, D);
+            mark("swiglu gate");
+            sw::swiglu_gate_backward(gp, up, ds, dgp, dup, (size_t)N * F);
+            mark("gate and up linear");
+            lin::linear_backward(h2, W("wg"), dgp, dh2, dW("wg"), dW("bg"), N, D, F);
+            lin::linear_backward(h2, W("wu"), dup, dh2, dW("wu"), dW("bu"), N, D, F);
+        } else {
+            mark("mlp second linear and residual");
+            CUDA_CHECK(cudaMemcpyAsync(dx1, dx2, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
+            lin::linear_backward(s, W("w2"), dx2, ds, dW("w2"), dW("b2"), N, HID, D);
+            mark("gelu");
+            sw::ew::launch_backward<sw::ew::Gelu>(gp, ds, dgp, N * HID, blocks(N * HID));
+            mark("mlp first linear");
+            lin::linear_backward(h2, W("w1"), dgp, dh2, dW("w1"), dW("b1"), N, D, HID);
+        }
+        mark("norm");
+        norm_backward(x1, "ln2", dh2, mean2, r2, dx1);
         mark("out linear and residual");
         // x1 = x0 + attention: the same
         CUDA_CHECK(cudaMemcpyAsync(dx0, dx1, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -449,23 +534,31 @@ struct Gpt {
         mark("heads apart and together, rope");
         split_heads(dO, datt);
         mark("attention");
+        // without rope, the grads of q and k go straight to the heads' grads
+        const float *qa = g_llama ? qr : qh, *ka = g_llama ? kr : kh;
+        float *dqa = g_llama ? dqr : dqh, *dka = g_llama ? dkr : dkh;
         if (g_naive_attention) {
-            attb::attention_backward(qr, kr, vh, datt, dqr, dkr, dvh, P, dP, scratch, B * H, T, T, HD, HD, true);
+            attb::attention_backward(qa, ka, vh, datt, dqa, dka, dvh, P, dP, scratch, B * H, T, T, HD, HD, true);
         } else {
-            small::attention_small_backward(qr, kr, vh, datt, dqr, dkr, dvh, B * H, T, T, HD, HD, true);
+            small::attention_small_backward(qa, ka, vh, datt, dqa, dka, dvh, B * H, T, T, HD, HD, true);
         }
         mark("heads apart and together, rope");
-        rp::rope_backward(dqr, dqh, rope, (size_t)B * H * T, T, HD);
-        rp::rope_backward(dkr, dkh, rope, (size_t)B * H * T, T, HD);
+        if (g_llama) {
+            rp::rope_backward(dqr, dqh, rope, (size_t)B * H * T, T, HD);
+            rp::rope_backward(dkr, dkh, rope, (size_t)B * H * T, T, HD);
+        }
         merge_heads(dqh, dq), merge_heads(dkh, dk), merge_heads(dvh, dv);
         mark("q, k, v linear");
         lin::linear_backward(h1, W("wq"), dq, dh1, dW("wq"), dW("bq"), N, D, D);
         lin::linear_backward(h1, W("wk"), dk, dh1, dW("wk"), dW("bk"), N, D, D);
         lin::linear_backward(h1, W("wv"), dv, dh1, dW("wv"), dW("bv"), N, D, D);
-        mark("rms norm");
-        rms::rms_norm_backward(x0, W("ln1"), dh1, r1, dx0, dW("ln1"), N, D);
+        mark("norm");
+        norm_backward(x0, "ln1", dh1, mean1, r1, dx0);
         mark("embedding");
         emb::embedding_backward_sorted(ids, dx0, dW("tok"), V, D, N);
+        if (!g_llama) {
+            positions_backward<<<blocks(T * D), THREADS>>>(dx0, dW("pos"));
+        }
     }
 
     void update(int step) {
@@ -482,9 +575,10 @@ struct Gpt {
 double hash_mix(size_t i) { return (double)(uint32_t)(i * 2654435761ull) / 4294967296.0 - 0.5; }
 
 std::vector<std::string> fixture_lines(const char *key) {
-    std::ifstream f("tests/gpt_macrograd.txt");
+    const char *path = g_llama ? "tests/gpt_macrograd.txt" : "tests/gpt_defaults_macrograd.txt";
+    std::ifstream f(path);
     if (!f) {
-        fprintf(stderr, "can't open tests/gpt_macrograd.txt, run from the repo root\n");
+        fprintf(stderr, "can't open %s, run from the repo root\n", path);
         exit(1);
     }
     std::vector<std::string> out;
@@ -577,8 +671,11 @@ int check(const Text &text, const Model &model) {
                     double x = grads[t.offset + i];
                     n2 += x * x, mx += x * hash_mix(i), scale += fabs(x);
                 }
-                // the mix is a sum of terms of both signs, so it's compared to the size of its terms
-                double en = fabs(sqrt(n2) - norm) / norm, em = fabs(mx - mix) / (0.5 * scale);
+                // the mix is a sum of terms of both signs, so it's compared to the size of its
+                // terms. both are compared to at least 1e-5: in the default model bk's gradient is
+                // exactly 0 (the same bias on every key moves a whole row of scores together,
+                // which softmax ignores), so macrograd gets 5e-19 of rounding and float 3e-10
+                double en = fabs(sqrt(n2) - norm) / fmax(norm, 1e-5), em = fabs(mx - mix) / fmax(0.5 * scale, 1e-5);
                 printf("  %-4s %.1e %.1e\n", name.c_str(), en, em);
                 worst_g = std::max({worst_g, en, em});
             }
@@ -809,7 +906,9 @@ int main(int argc, char **argv) {
         checking = checking || !strcmp(argv[i], "--check");
         parts = parts || !strcmp(argv[i], "--breakdown");
         g_naive_attention = g_naive_attention || !strcmp(argv[i], "--naive-attention");
+        g_llama = g_llama && strcmp(argv[i], "--defaults");
     }
+    printf("model: %s\n", g_llama ? "LLaMA-style (rope, rms norm, swiglu)" : "train_gpt.py's defaults (learned positions, layer norm, gelu MLP)");
     printf("attention: %s\n", g_naive_attention ? "naive, per head" : "attention_small, all heads at once");
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));

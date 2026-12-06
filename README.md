@@ -732,6 +732,25 @@ On 2^24 values, clipping takes 0.629 ms (320 GB/s at 12 bytes a value: `g` read 
 
 All 9 deliberate bugs I put into copies of the file fail the test. One got through at first: adding the squares in float only moved `|g|` by about 1e-7, inside the first tolerance of 1e-6, so the tolerance is now the 1.5e-7 that rounding allows. The first timing was wrong too: after the first call the gradients were already short enough, so the timed calls didn't clip. Now each call halves the norm.
 
+### Char GPT: macrograd's default model too
+
+`./build/train_gpt --defaults` trains `train_gpt.py`'s default model instead of the LLaMA-style one: a learned position embedding added to the input, layer norm (`kernels/layer_norm.cu`), and a gelu MLP 4 times as wide as the model (`gelu` from `kernels/elementwise.cu`), 17,505 weights. The positions' backward adds each position's gradient over the batch in a fixed order. `tests/make_gpt_fixture.py --defaults` writes `tests/gpt_defaults_macrograd.txt` for `--check`:
+
+- batches, starting weights (within 2.9e-15), lr schedule: the same as macrograd's.
+- The first step's gradients, all 22 tensors: within 3.5e-5, and within 5e-8 for all but one. The odd one is the key bias. Its gradient is exactly 0 in this model: the same bias on every key moves a whole row of scores together, and softmax ignores that. macrograd gets 5e-19 of rounding and the GPU 3.5e-10, so the check compares gradients to at least 1e-5 of size. With rope each key is turned by its position, so in the LLaMA-style model the bias does get a gradient.
+- The losses of the first 10 steps: within 1.0e-6.
+
+The full run prints the same numbers as macrograd's, to the 3 decimals they print, at all 15 points:
+
+| Step | Train loss | Val loss (16 batches) |
+|---|---|---|
+| 100 | 2.959 | 2.655 |
+| 500 | 2.400 | 2.384 |
+| 1000 | 2.249 | 2.234 |
+| 1500 | 2.152 | 2.184 |
+
+A step takes 0.392 ms with plain launches and 0.331 ms with the graph (the graph's 1500 losses match plain launches to the bit), against 521 ms in macrograd. All 7 deliberate bugs I put into the new parts fail the check: no positions, the positions' gradient from one example only, gelu's slope taken at its output, gamma used as beta, the MLP's residual gradient missing, rope applied anyway, and the wrong inner size in the MLP's second matmul.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
