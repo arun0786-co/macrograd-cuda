@@ -663,7 +663,26 @@ The full 1500-step run on the GPU and macrograd's on the CPU print the same numb
 | 1000 | 2.138 | 2.158 |
 | 1500 | 2.053 | 2.109 |
 
-A training step takes 1.69 ms on the GPU and 514 ms in macrograd, 304 times as long. At this size the GPU spends its time starting kernels. By my count from the code a step is about 335 GPU operations, and 256 of them are attention's matmuls, two for each of the 32 heads in the forward, and six in the backward, which runs the forward again. Doing all heads in one launch would cut most of them. All 9 deliberate bugs I put into copies of the program fail the check (either residual gradient missing, the key layer's gradient not reaching the norm before it, heads put together in the wrong order, no causal mask, a skipped rope backward, gradients not zeroed, `gauss` without its second value, the schedule one step off). The last of these got through at first: one step's shift changes the lr by about 1e-6 of itself in the first 10 steps, too little for the losses to show, so the check now compares the schedule itself.
+A training step takes 1.69 ms on the GPU and 514 ms in macrograd, 304 times as long. At this size the GPU spends its time starting kernels. By my count from the code a step is about 335 GPU operations, and 256 of them are attention's matmuls, two for each of the 32 heads in the forward, and six in the backward, which runs the forward again. With `kernels/attention_small.cu` (next section), which does all heads in one launch, the step takes 0.383 ms and the run prints the same losses; `--naive-attention` goes back to the per-head matmuls, 1.663 ms in the same run. That's 1340 times faster than macrograd. All 9 deliberate bugs I put into copies of the program fail the check (either residual gradient missing, the key layer's gradient not reaching the norm before it, heads put together in the wrong order, no causal mask, a skipped rope backward, gradients not zeroed, `gauss` without its second value, the schedule one step off). The last of these got through at first: one step's shift changes the lr by about 1e-6 of itself in the first 10 steps, too little for the losses to show, so the check now compares the schedule itself.
+
+### Attention for short sequences, all heads at once
+
+`kernels/attention_small.cu` is attention and its backward for short sequences and small heads, with one block per head and the head's `q`, `k`, `v` (and in the backward `dO`, `P` and `dS`) in shared memory. The forward is one launch and the backward is one launch, for all heads. In the backward each thread first takes whole query rows (`P`, `dS` and `dq`), then, after the block has finished those, whole key rows (`dk` and `dv`, sums down a column of `dS` and `P`). No value is added to by two threads, so the backward gives the same bits every run. It needs everything for one head in 48 KB of shared memory: up to `T = 64` with `d = 16`.
+
+- 10 shapes, causal and not, against the CPU versions in double: largest error 4.7e-7. They cover more rows than threads, more keys than queries, `d` different from `dv`, and a single value.
+- Inputs are nan past their end, and `dq`, `dk` and `dv` hold a finite marker there that has to survive.
+
+| Heads | T | d | Naive forward | Small forward | Naive backward | Small backward |
+|---|---|---|---|---|---|---|
+| 32 | 16 | 8 | 348.0 µs | 10.8 µs | 1311.8 µs | 34.7 µs |
+| 256 | 16 | 8 | 2739.2 µs | 16.8 µs | 8719.6 µs | 34.2 µs |
+| 32 | 64 | 8 | 402.5 µs | 62.4 µs | 1343.8 µs | 134.9 µs |
+| 256 | 64 | 8 | 3756.3 µs | 336.2 µs | 12577.6 µs | 680.3 µs |
+| 64 | 32 | 16 | 738.3 µs | 62.2 µs | 2753.4 µs | 129.9 µs |
+
+(causal in every row.) The naive versions, from `attention.cu` and `attention_backward.cu`, launch two matmuls per head in the forward and six in the backward, so their time grows with the number of heads. Here 32 and 256 heads of 16 positions take about the same time, since 256 blocks still don't fill the GPU for long. In the char GPT this takes a training step from 1.663 to 0.383 ms.
+
+All 9 deliberate bugs I put into copies of the file fail the test. One got through at first: a backward that loaded only part of `v` still passed, because the forward launched just before it had left the right values in the same spot of shared memory. The test now fills shared memory with nan before every launch.
 
 ## References
 
