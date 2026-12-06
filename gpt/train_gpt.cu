@@ -23,7 +23,9 @@
 // MACROGRAD_NO_MAIN so their tests are left out, as in mnist/train_mlp.cu.
 //
 //   ./build/train_gpt           trains for 1500 steps, printing the train loss and the loss
-//                               on the 16 val batches every 100 steps, like train_gpt.py
+//                               on the 16 val batches every 100 steps, like train_gpt.py.
+//                               it does this twice, with plain launches and with each step
+//                               replayed from a CUDA graph, and checks the losses match
 //   ./build/train_gpt --check   checks the batches, the starting weights, the first step's
 //                               gradients and the first 10 losses against macrograd's
 //                               (tests/gpt_macrograd.txt, from tests/make_gpt_fixture.py)
@@ -33,7 +35,11 @@
 // needs data/tinyshakespeare.txt (macrograd's datasets/tinyshakespeare.txt, or
 // https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt).
 // build and run from the repo root:
-//   nvcc -O3 -arch=native -std=c++17 gpt/train_gpt.cu -lcublas -o build/train_gpt && ./build/train_gpt
+//   nvcc -O3 -arch=native -std=c++17 --default-stream per-thread gpt/train_gpt.cu -lcublas -o build/train_gpt && ./build/train_gpt
+//
+// --default-stream per-thread is for the graph: only work on a stream other than the legacy
+// default stream can be recorded, and with it every launch without a stream goes on the
+// thread's own stream, as in mnist/train_mlp.cu
 
 #include <algorithm>
 #include <cmath>
@@ -523,35 +529,107 @@ int check(const Text &text, const Model &model) {
     return ok ? 0 : 1;
 }
 
-int train(const Text &text, const Model &model) {
+// ---- a step as a CUDA graph ----
+//
+// a recorded graph replays the same launches with the same arguments, so what changes from
+// step to step lives on the GPU: the step number, which picks the batch, the AdamW
+// constants (worked out for every step up front by the same code as AdamW::launch) and
+// where the loss goes. a one-thread kernel moves the step on at the end
+
+__global__ void gather_batch(const int *all_ids, const int *all_tg, const int *step, int *ids, int *tg) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) {
+        size_t at = (size_t)(*step - 1) * N + i;
+        ids[i] = all_ids[at], tg[i] = all_tg[at];
+    }
+}
+
+__global__ void adamw_from_table(float *w, const float *grad, float *m, float *v, const opt::AdamConsts *table,
+                                 const int *step, size_t n) {
+    opt::AdamConsts k = table[*step - 1];
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        opt::adamw_one(i, w, grad, m, v, k);
+    }
+}
+
+__global__ void save_loss_and_count(const float *loss, float *losses, int *step) {
+    losses[*step - 1] = *loss;
+    *step += 1;
+}
+
+struct Run {
+    std::vector<float> losses;
+    float ms_per_step;
+};
+
+// trains for STEPS steps, with plain launches or (after a plain first step, which makes the
+// scratch buffers the kernels allocate on first use) with each step replayed from a graph
+Run run(const Text &text, const Model &model, bool graph) {
     // every batch up front: the 1500 training batches and the 16 val ones
     std::vector<int> ids((size_t)STEPS * N), tg((size_t)STEPS * N), vids(VAL_BATCHES * N), vtg(VAL_BATCHES * N);
     PyRandom val_rng(1), rng(2);
     for (int i = 0; i < VAL_BATCHES; i++) batch(text.val, val_rng, &vids[i * N], &vtg[i * N]);
     for (int i = 0; i < STEPS; i++) batch(text.train, rng, &ids[(size_t)i * N], &tg[(size_t)i * N]);
-    int *d_ids, *d_tg, *d_vids, *d_vtg;
+    int *d_ids, *d_tg, *d_vids, *d_vtg, *cur_ids, *cur_tg, *d_step;
     int **dst[] = {&d_ids, &d_tg, &d_vids, &d_vtg};
     std::vector<int> *src[] = {&ids, &tg, &vids, &vtg};
     for (int i = 0; i < 4; i++) {
         CUDA_CHECK(cudaMalloc(dst[i], src[i]->size() * sizeof(int)));
         CUDA_CHECK(cudaMemcpy(*dst[i], src[i]->data(), src[i]->size() * sizeof(int), cudaMemcpyHostToDevice));
     }
+    CUDA_CHECK(cudaMalloc(&cur_ids, N * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&cur_tg, N * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_step, sizeof(int)));
     Gpt gpt(model, text.vocab, model.init());
     float *losses = alloc(STEPS);
-    cudaEvent_t start, stop;
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
-    float train_ms = 0.0f;
-    printf("%d parameters\n", (int)model.total);
+
+    std::vector<opt::AdamConsts> consts(STEPS);
     for (int step = 1; step <= STEPS; step++) {
-        if (step % 100 == 1) {
-            CUDA_CHECK(cudaEventRecord(start));
-        }
+        gpt.adam.lr = lr_at(step), gpt.adam.t = step;
+        consts[step - 1] = gpt.adam.consts();
+    }
+    opt::AdamConsts *d_consts;
+    CUDA_CHECK(cudaMalloc(&d_consts, STEPS * sizeof(opt::AdamConsts)));
+    CUDA_CHECK(cudaMemcpy(d_consts, consts.data(), STEPS * sizeof(opt::AdamConsts), cudaMemcpyHostToDevice));
+
+    auto plain_step = [&](int step) {
         const int *in = d_ids + (size_t)(step - 1) * N, *t = d_tg + (size_t)(step - 1) * N;
         gpt.forward(in, t);
         gpt.backward(in, t);
         gpt.update(step);
         CUDA_CHECK(cudaMemcpyAsync(losses + step - 1, gpt.loss, sizeof(float), cudaMemcpyDeviceToDevice));
+    };
+    cudaGraphExec_t exec = nullptr;
+
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    float train_ms = 0.0f;
+    printf("\n%s\n", graph ? "each step a CUDA graph" : "plain launches");
+    for (int step = 1; step <= STEPS; step++) {
+        if (step % 100 == 1) {
+            CUDA_CHECK(cudaEventRecord(start));
+        }
+        if (!graph || step == 1) {
+            plain_step(step);
+        } else {
+            if (!exec) {
+                int two = 2;
+                CUDA_CHECK(cudaMemcpy(d_step, &two, sizeof(int), cudaMemcpyHostToDevice));
+                cudaGraph_t g;
+                CUDA_CHECK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeGlobal));
+                gather_batch<<<(N + THREADS - 1) / THREADS, THREADS>>>(d_ids, d_tg, d_step, cur_ids, cur_tg);
+                gpt.forward(cur_ids, cur_tg);
+                gpt.backward(cur_ids, cur_tg);
+                adamw_from_table<<<opt::blocks_for(model.total), THREADS>>>(gpt.w, gpt.dw, gpt.adam_m, gpt.adam_v,
+                                                                           d_consts, d_step, model.total);
+                save_loss_and_count<<<1, 1>>>(gpt.loss, losses, d_step);
+                CUDA_CHECK(cudaStreamEndCapture(cudaStreamPerThread, &g));
+                CUDA_CHECK(cudaGraphInstantiate(&exec, g, 0));
+                CUDA_CHECK(cudaGraphDestroy(g));
+            }
+            CUDA_CHECK(cudaGraphLaunch(exec, cudaStreamPerThread));
+        }
         if (step % 100 == 0) {
             CUDA_CHECK(cudaEventRecord(stop));
             CUDA_CHECK(cudaEventSynchronize(stop));
@@ -573,8 +651,30 @@ int train(const Text &text, const Model &model) {
                    train_ms / 1e3);
         }
     }
-    printf("\n%.3f ms per training step\n", train_ms / STEPS);
-    return 0;
+    printf("%.3f ms per training step\n", train_ms / STEPS);
+    Run r{std::vector<float>(STEPS), train_ms / STEPS};
+    CUDA_CHECK(cudaMemcpy(r.losses.data(), losses, STEPS * sizeof(float), cudaMemcpyDeviceToHost));
+    if (exec) {
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+    }
+    return r;
+}
+
+// trains twice, with plain launches and with a graph, which run the same kernels in the
+// same order, so every loss has to come out the same to the bit
+int train(const Text &text, const Model &model) {
+    printf("%d parameters\n", (int)model.total);
+    Run plain = run(text, model, false), graphed = run(text, model, true);
+    bool same = memcmp(plain.losses.data(), graphed.losses.data(), STEPS * sizeof(float)) == 0;
+    printf("\nthe graph's %d losses are the same as plain launches': %s\n", STEPS, same ? "yes, to the bit" : "NO");
+    for (int i = 0; i < STEPS && !same; i++) {
+        if (memcmp(&plain.losses[i], &graphed.losses[i], sizeof(float))) {
+            printf("first difference at step %d: %.9g and %.9g\n", i + 1, plain.losses[i], graphed.losses[i]);
+            break;
+        }
+    }
+    printf("%.3f ms per step with plain launches, %.3f with the graph\n", plain.ms_per_step, graphed.ms_per_step);
+    return same ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
