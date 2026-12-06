@@ -29,6 +29,7 @@
 //   ./build/train_gpt --check   checks the batches, the starting weights, the first step's
 //                               gradients and the first 10 losses against macrograd's
 //                               (tests/gpt_macrograd.txt, from tests/make_gpt_fixture.py)
+//   ./build/train_gpt --breakdown   the GPU time of each part of a step
 //   --naive-attention           uses the per-head matmuls of attention.cu and
 //                               attention_backward.cu instead of attention_small.cu
 //
@@ -277,6 +278,44 @@ void merge_heads(const float *in, float *out) { heads_kernel<false><<<(N * D + T
 // the lr of step 1, 2, ..., STEPS: the cosine schedule, which moves on after each step
 double lr_at(int step) { return LR * (1.0 + cos(M_PI * (step - 1) / STEPS)) / 2.0; }
 
+// ---- timing the parts of a step ----
+
+// with --breakdown, a step records a CUDA event at the start of each named part, and the
+// time to the next event is added to that part's total. parts with the same name, like
+// the three rms norms, add up together
+struct Parts {
+    std::vector<std::string> names, order;
+    std::vector<cudaEvent_t> events;
+    std::vector<double> totals;
+    size_t used = 0;
+    void mark(const char *name) {
+        if (used == events.size()) {
+            cudaEvent_t e;
+            CUDA_CHECK(cudaEventCreate(&e));
+            events.push_back(e);
+            names.push_back("");
+        }
+        names[used] = name;
+        CUDA_CHECK(cudaEventRecord(events[used++]));
+    }
+    // after a step: the last mark ends it
+    void add_step() {
+        CUDA_CHECK(cudaEventSynchronize(events[used - 1]));
+        for (size_t k = 0; k + 1 < used; k++) {
+            float ms;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, events[k], events[k + 1]));
+            auto at = std::find(order.begin(), order.end(), names[k]);
+            if (at == order.end()) {
+                order.push_back(names[k]);
+                totals.push_back(0.0);
+                at = order.end() - 1;
+            }
+            totals[at - order.begin()] += ms;
+        }
+        used = 0;
+    }
+};
+
 // ---- the GPU side ----
 
 float *alloc(size_t n) {
@@ -301,6 +340,10 @@ struct Gpt {
         *dv, *dh1, *dx0, *P, *dP, *scratch;
     size_t g_size;
     opt::AdamW adam{LR, 0.9, 0.999, 1e-8, WEIGHT_DECAY};
+    Parts *parts = nullptr;
+    void mark(const char *name) {
+        if (parts) parts->mark(name);
+    }
 
     Gpt(const Model &model, int vocab, const std::vector<double> &w0) : m(model), V(vocab) {
         w = alloc(m.total), dw = alloc(m.total), adam_m = alloc(m.total), adam_v = alloc(m.total);
@@ -335,71 +378,102 @@ struct Gpt {
 
     // the loss of one batch into *loss; ids and targets on the GPU
     void forward(const int *ids, const int *targets) {
+        mark("embedding");
         emb::embedding_forward(W("tok"), ids, x0, V, D, N);
+        mark("rms norm");
         rms::rms_norm_forward(x0, W("ln1"), h1, r1, N, D);
+        mark("q, k, v linear");
         lin::linear_forward(h1, W("wq"), W("bq"), q, N, D, D);
         lin::linear_forward(h1, W("wk"), W("bk"), k, N, D, D);
         lin::linear_forward(h1, W("wv"), W("bv"), v, N, D, D);
+        mark("heads apart and together, rope");
         split_heads(q, qh), split_heads(k, kh), split_heads(v, vh);
         rp::rope_forward(qh, qr, rope, (size_t)B * H * T, T, HD);
         rp::rope_forward(kh, kr, rope, (size_t)B * H * T, T, HD);
+        mark("attention");
         if (g_naive_attention) {
             attb::naive::attention_naive(qr, kr, vh, S, att, B * H, T, T, HD, HD, true);
         } else {
             small::attention_small(qr, kr, vh, nullptr, att, B * H, T, T, HD, HD, true);
         }
+        mark("heads apart and together, rope");
         merge_heads(att, o);
+        mark("out linear and residual");
         // x1 = x0 + o @ Wo + bo: the matmul adds into a copy of x0
         CUDA_CHECK(cudaMemcpyAsync(x1, x0, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
         lin::matmul<false, false>(o, W("wo"), x1, W("bo"), true, N, D, D);
+        mark("rms norm");
         rms::rms_norm_forward(x1, W("ln2"), h2, r2, N, D);
+        mark("gate and up linear");
         lin::linear_forward(h2, W("wg"), W("bg"), gp, N, D, F);
         lin::linear_forward(h2, W("wu"), W("bu"), up, N, D, F);
+        mark("swiglu gate");
         sw::swiglu_gate(gp, up, s, (size_t)N * F);
+        mark("down linear and residual");
         CUDA_CHECK(cudaMemcpyAsync(x2, x1, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
         lin::matmul<false, false>(s, W("wd"), x2, W("bd"), true, N, D, F);
+        mark("rms norm");
         rms::rms_norm_forward(x2, W("lnf"), h3, r3, N, D);
+        mark("head linear");
         lin::linear_forward(h3, W("wh"), W("bh"), logits, N, D, V);
+        mark("cross entropy");
         xent::cross_entropy(logits, targets, row_loss, stats, loss, N, V);
     }
 
     // the gradients of *loss into dw, in the reverse order of forward
     void backward(const int *ids, const int *targets) {
+        mark("zero the gradients");
         CUDA_CHECK(cudaMemsetAsync(g, 0, g_size * sizeof(float)));
         CUDA_CHECK(cudaMemsetAsync(dw, 0, m.total * sizeof(float)));
+        mark("cross entropy");
         xent::cross_entropy_backward(logits, targets, stats, one, dlogits, N, V);
+        mark("head linear");
         lin::linear_backward(h3, W("wh"), dlogits, dh3, dW("wh"), dW("bh"), N, D, V);
+        mark("rms norm");
         rms::rms_norm_backward(x2, W("lnf"), dh3, r3, dx2, dW("lnf"), N, D);
+        mark("down linear and residual");
         // x2 = x1 + mlp: dx2 goes to both, the mlp's output and x1
         CUDA_CHECK(cudaMemcpyAsync(dx1, dx2, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
         lin::linear_backward(s, W("wd"), dx2, ds, dW("wd"), dW("bd"), N, F, D);
+        mark("swiglu gate");
         sw::swiglu_gate_backward(gp, up, ds, dgp, dup, (size_t)N * F);
+        mark("gate and up linear");
         lin::linear_backward(h2, W("wg"), dgp, dh2, dW("wg"), dW("bg"), N, D, F);
         lin::linear_backward(h2, W("wu"), dup, dh2, dW("wu"), dW("bu"), N, D, F);
+        mark("rms norm");
         rms::rms_norm_backward(x1, W("ln2"), dh2, r2, dx1, dW("ln2"), N, D);
+        mark("out linear and residual");
         // x1 = x0 + attention: the same
         CUDA_CHECK(cudaMemcpyAsync(dx0, dx1, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
         lin::linear_backward(o, W("wo"), dx1, dO, dW("wo"), dW("bo"), N, D, D);
+        mark("heads apart and together, rope");
         split_heads(dO, datt);
+        mark("attention");
         if (g_naive_attention) {
             attb::attention_backward(qr, kr, vh, datt, dqr, dkr, dvh, P, dP, scratch, B * H, T, T, HD, HD, true);
         } else {
             small::attention_small_backward(qr, kr, vh, datt, dqr, dkr, dvh, B * H, T, T, HD, HD, true);
         }
+        mark("heads apart and together, rope");
         rp::rope_backward(dqr, dqh, rope, (size_t)B * H * T, T, HD);
         rp::rope_backward(dkr, dkh, rope, (size_t)B * H * T, T, HD);
         merge_heads(dqh, dq), merge_heads(dkh, dk), merge_heads(dvh, dv);
+        mark("q, k, v linear");
         lin::linear_backward(h1, W("wq"), dq, dh1, dW("wq"), dW("bq"), N, D, D);
         lin::linear_backward(h1, W("wk"), dk, dh1, dW("wk"), dW("bk"), N, D, D);
         lin::linear_backward(h1, W("wv"), dv, dh1, dW("wv"), dW("bv"), N, D, D);
+        mark("rms norm");
         rms::rms_norm_backward(x0, W("ln1"), dh1, r1, dx0, dW("ln1"), N, D);
+        mark("embedding");
         emb::embedding_backward_sorted(ids, dx0, dW("tok"), V, D, N);
     }
 
     void update(int step) {
         adam.lr = lr_at(step);
         adam.t = step;
+        mark("adamw");
         adam.launch(w, dw, adam_m, adam_v, m.total);
+        mark("end");
     }
 };
 
@@ -660,6 +734,58 @@ Run run(const Text &text, const Model &model, bool graph) {
     return r;
 }
 
+// --breakdown: the GPU time of each part of a step, over 200 steps after 10 to warm up.
+// the parts are timed with plain launches and an event between every two, so they add up
+// to a bit more than a step without the events, which is timed too
+int breakdown(const Text &text, const Model &model) {
+    std::vector<int> ids((size_t)STEPS * N), tg((size_t)STEPS * N);
+    PyRandom rng(2);
+    for (int i = 0; i < STEPS; i++) batch(text.train, rng, &ids[(size_t)i * N], &tg[(size_t)i * N]);
+    int *d_ids, *d_tg;
+    CUDA_CHECK(cudaMalloc(&d_ids, ids.size() * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_tg, tg.size() * sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_tg, tg.data(), tg.size() * sizeof(int), cudaMemcpyHostToDevice));
+    Gpt gpt(model, text.vocab, model.init());
+    auto step = [&](int s) {
+        const int *in = d_ids + (size_t)(s - 1) * N, *t = d_tg + (size_t)(s - 1) * N;
+        gpt.forward(in, t);
+        gpt.backward(in, t);
+        gpt.update(s);
+    };
+    const int WARM = 10, TIMED = 200;
+    for (int s = 1; s <= WARM; s++) step(s);
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventRecord(start));
+    for (int s = WARM + 1; s <= WARM + TIMED; s++) step(s);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    float whole;
+    CUDA_CHECK(cudaEventElapsedTime(&whole, start, stop));
+    Parts parts;
+    gpt.parts = &parts;
+    for (int s = WARM + TIMED + 1; s <= WARM + 2 * TIMED; s++) {
+        step(s);
+        parts.add_step();
+    }
+    gpt.parts = nullptr;
+    double sum = 0.0;
+    for (double t : parts.totals) sum += t;
+    printf("\n| Part (forward and backward) | us per step | share |\n|---|---|---|\n");
+    std::vector<size_t> by(parts.order.size());
+    for (size_t i = 0; i < by.size(); i++) by[i] = i;
+    std::sort(by.begin(), by.end(), [&](size_t a, size_t b) { return parts.totals[a] > parts.totals[b]; });
+    for (size_t i : by) {
+        printf("| %s | %.1f | %.0f%% |\n", parts.order[i].c_str(), parts.totals[i] * 1e3 / TIMED,
+               100.0 * parts.totals[i] / sum);
+    }
+    printf("| sum | %.1f | |\n", sum * 1e3 / TIMED);
+    printf("\na step without the events: %.1f us\n", whole * 1e3 / TIMED);
+    return 0;
+}
+
 // trains twice, with plain launches and with a graph, which run the same kernels in the
 // same order, so every loss has to come out the same to the bit
 int train(const Text &text, const Model &model) {
@@ -678,9 +804,10 @@ int train(const Text &text, const Model &model) {
 }
 
 int main(int argc, char **argv) {
-    bool checking = false;
+    bool checking = false, parts = false;
     for (int i = 1; i < argc; i++) {
         checking = checking || !strcmp(argv[i], "--check");
+        parts = parts || !strcmp(argv[i], "--breakdown");
         g_naive_attention = g_naive_attention || !strcmp(argv[i], "--naive-attention");
     }
     printf("attention: %s\n", g_naive_attention ? "naive, per head" : "attention_small, all heads at once");
@@ -690,5 +817,5 @@ int main(int argc, char **argv) {
     Text text = load_text("data/tinyshakespeare.txt");
     printf("%zu characters, %d different\n", text.train.size() + text.val.size(), text.vocab);
     Model model(text.vocab);
-    return checking ? check(text, model) : train(text, model);
+    return checking ? check(text, model) : parts ? breakdown(text, model) : train(text, model);
 }
