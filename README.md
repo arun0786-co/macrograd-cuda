@@ -795,6 +795,32 @@ Though a from this suite beauted in him.
 
 Writing it took 1.48 s for 300 characters, since each character runs a whole batch of 32 windows of 64 to use one.
 
+### Char GPT: q, k and v in one launch
+
+The breakdown showed the step's time going on launches of tiny linear layers. `q`, `k` and `v` read the same input, as do gate and up, so `kernels/linear.cu` now has `linear_forward_many` and `linear_backward_many` for several linears with one input. The matmul kernel takes a batch: block `z` works on matmul `z / splits`, part `z % splits` of `K`, and each matmul's A, B, C and bias are a fixed step from the one before. The model already lays its weights out that way: `wq bq wk bk wv bv` follow each other in the weight buffer, so the next layer's weight and bias are both `D * D + D` floats on, and the same holds in the gradients. The activations `q`, `k`, `v` (and the gate and up outputs) are now allocated next to each other. `dx` gets all three products: each goes to its own slice, then the kernel that adds split parts adds them into `dx` in order, as three launches adding into `dx` one after another would. `dW` and `db` are batched the same way.
+
+Each matmul in a batch gets the tile size and `K` split it would get alone, so every value is computed exactly as before and only the launches change. `q`, `k`, `v` go from 15 launches to 6, and gate and up from 12 to 6.
+
+- `./build/linear` runs 2 and 3 linears on 8 shapes with all three layouts (fixed, auto, split), with gaps between the layers, against the same linears one at a time. All outputs, the gaps and the floats past the end are the same to the bit.
+- `./build/train_gpt --check` runs a second copy of the model with `--separate-linears` alongside: the gradients and losses of all 10 steps are the same to the bit, for the LLaMA-style, default and 2-layer models. The macrograd checks pass as before. The full runs print the same 15 lines, and the graph's losses match plain launches to the bit. Both models write the same 300 characters as before.
+
+| Linears | One at a time, forward | Batched | One at a time, backward | Batched |
+|---|---|---|---|---|
+| q, k, v: 3 of 128 x 32 -> 32 | 0.0283 ms | 0.0095 | 0.0662 | 0.0207 |
+| gate, up: 2 of 128 x 32 -> 85 | 0.0212 | 0.0107 | 0.0463 | 0.0235 |
+| 3 of 2048 x 128 -> 128 | 0.1907 | 0.1357 | 0.3853 | 0.2954 |
+| 2 of 2048 x 128 -> 341 | 0.2559 | 0.2259 | 0.7125 | 0.5553 |
+
+| ms per training step | One at a time, graph | Batched, graph | One at a time, plain | Batched, plain |
+|---|---|---|---|---|
+| LLaMA-style | 0.392 | 0.298 | 0.410 | 0.314 to 0.354 |
+| defaults | 0.356 | 0.294 | 0.372 | 0.307 |
+| 4 layers, dim 128, T 64, batch 32 | 18.50 | 17.13 | 18.49 | 17.06 |
+
+(two runs of each small model, the same within 0.005 ms except where a range is given; one run of the big one.) The LLaMA-style step is 24% faster and the default one 17%, with fewer layers batched. In `--breakdown`, `q, k, v linear` drops from 100.9 to 38.5 µs per step and `gate and up linear` from 72.3 to 39.6. The first `--breakdown` after the GPU has been idle comes out slow, 394 µs for a whole step against 308 once warm, so the numbers here are from runs after a training run. The big model gains 8%: its matmuls are big enough that the launches matter less.
+
+18 of the 19 deliberate bugs I put into copies of `linear.cu` and `train_gpt.cu` fail the tests. In `linear.cu`: the step left off A, B, C, the bias, or `dy` in the column sums, the column sums done for the first layer only, the split count worked out without the batch, the parts added in the wrong order, what `C` held added twice, a sum written straight to `C`, and only the first output finished. In `train_gpt.cu`: two of the three layers forward or backward, the wrong weight step, the wrong step between gate's and up's outputs, all three backwards reading `dq`, gate and up giving nothing to `dx`, and `up` allocated apart from `gate`. The one that gets through sizes the split parts buffer for one matmul instead of the batch. The buffer only grows, and the test's earlier shapes had already made it big enough, so the writes past the size asked for landed in memory the buffer owned.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
