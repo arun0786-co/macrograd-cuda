@@ -16,6 +16,8 @@
 // 2. at the end each value of C can add a bias (forward) or add into what C already holds
 //    (backward)
 // db is a column sum, done by its own kernel.
+// linear_forward_many and linear_backward_many do several linears that read the same
+// input, like q, k and v, with one launch per matmul for all of them (see Batch).
 //
 // the 2d kernel's 128 x 128 blocks are too big for a small batch: a batch of 64 with 128
 // outputs is one block, so one SM does the whole forward. matmul() picks a layout by shape
@@ -103,6 +105,19 @@ struct Finish {
     const float *mask = nullptr;  // M x N, like C
 };
 
+// several matmuls of the same shape in one launch: the g-th reads A + g * a_step and
+// B + g * b_step and writes C + g * c_step, with bias + g * bias_step. with sum set they
+// all add into the one C instead, in order g = 0, 1, ..., as count matmuls with accumulate
+// would one after another. block z works on matmul z / splits, part z % splits of K, so
+// each matmul is cut up and added up just as it would be alone, and the results are the
+// same to the bit; only the number of launches changes. for linears that read the same
+// input, like q, k and v
+struct Batch {
+    int count = 1;
+    size_t a_step = 0, b_step = 0, c_step = 0, bias_step = 0;
+    bool sum = false;
+};
+
 __device__ float finish(float v, Finish f, size_t i) {
     if (f.relu) {
         v = fmaxf(v, 0.0f);
@@ -115,13 +130,15 @@ __device__ float finish(float v, Finish f, size_t i) {
 
 template <typename T, bool TA, bool TB>
 __global__ void matmul_2d(const float *A, const float *B, float *C, const float *bias, bool accumulate,
-                          int M, int N, int K, int k_chunk, Finish fin) {
+                          int M, int N, int K, int k_chunk, Finish fin, Batch bt) {
     constexpr int BM = T::BM, BN = T::BN, BK = T::BK, TM = T::TM, TN = T::TN;
     __shared__ float As[BM * BK];
     __shared__ float Bs[BK * BN];
     int tcol = threadIdx.x % (BN / TN), trow = threadIdx.x / (BN / TN);
     int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
-    int k_begin = blockIdx.z * k_chunk, k_end = min(K, k_begin + k_chunk);
+    int splits = gridDim.z / bt.count, g = blockIdx.z / splits;
+    A += g * bt.a_step, B += g * bt.b_step;
+    int k_begin = blockIdx.z % splits * k_chunk, k_end = min(K, k_begin + k_chunk);
     float acc[TM][TN] = {};
     float a[TM], b[TN];
     for (int k0 = k_begin; k0 < k_end; k0 += BK) {
@@ -142,18 +159,20 @@ __global__ void matmul_2d(const float *A, const float *B, float *C, const float 
         }
         __syncthreads();
     }
-    float *out = C + (gridDim.z > 1 ? (size_t)blockIdx.z * M * N : 0);
+    // straight into C, or into the z-th slice of the parts buffer that C then is
+    bool direct = splits == 1 && !bt.sum;
+    float *out = direct ? C + g * bt.c_step : C + (size_t)blockIdx.z * M * N;
     for (int i = 0; i < TM; i++) {
         for (int j = 0; j < TN; j++) {
             int r = row0 + trow * TM + i, c = col0 + tcol * TN + j;
             if (r < M && c < N) {
                 float v = acc[i][j];
-                if (gridDim.z == 1) {
+                if (direct) {
                     if (bias) {
-                        v += bias[c];
+                        v += bias[g * bt.bias_step + c];
                     }
                     if (accumulate) {
-                        v += C[(size_t)r * N + c];
+                        v += out[(size_t)r * N + c];
                     }
                     v = finish(v, fin, (size_t)r * N + c);
                 }
@@ -164,23 +183,33 @@ __global__ void matmul_2d(const float *A, const float *B, float *C, const float 
 }
 
 // adds the parts in order z = 0, 1, 2, ..., so the result is the same on every run, then
-// the bias or what C held
-__global__ void add_parts(const float *parts, int count, float *C, const float *bias, bool accumulate, int M, int N,
-                          Finish fin) {
+// the bias or what C held. in a batch, matmul g's parts are g * splits ... g * splits +
+// splits - 1, and with sum each matmul's total is added to the ones before it, in order
+__global__ void add_parts(const float *parts, int splits, float *C, const float *bias, bool accumulate, int M, int N,
+                          Finish fin, Batch bt) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t MN = (size_t)M * N;
-    if (i < MN) {
-        float v = 0.0f;
-        for (int z = 0; z < count; z++) {
-            v += parts[z * MN + i];
+    if (i < (bt.sum ? 1 : bt.count) * MN) {
+        int g = (int)(i / MN), first = bt.sum ? 0 : g, last = bt.sum ? bt.count : g + 1;
+        size_t j = i % MN;
+        float *c = C + g * bt.c_step;
+        float total = 0.0f;
+        for (int h = first; h < last; h++) {
+            float v = 0.0f;
+            for (int z = 0; z < splits; z++) {
+                v += parts[((size_t)h * splits + z) * MN + j];
+            }
+            if (bias) {
+                v += bias[h * bt.bias_step + j % N];
+            }
+            if (h > first) {
+                v += total;
+            } else if (accumulate) {
+                v += c[j];
+            }
+            total = v;
         }
-        if (bias) {
-            v += bias[i % N];
-        }
-        if (accumulate) {
-            v += C[i];
-        }
-        C[i] = finish(v, fin, i);
+        c[j] = finish(total, fin, j);
     }
 }
 
@@ -210,18 +239,19 @@ int sm_count() {
 
 template <typename T, bool TA, bool TB>
 void run(const float *A, const float *B, float *C, const float *bias, bool accumulate, int M, int N, int K, int splits,
-         Finish fin = {}) {
+         Finish fin = {}, Batch bt = {}) {
     // parts of K a whole number of BK steps long, and no empty ones
     int k_chunk = ((K + splits - 1) / splits + T::BK - 1) / T::BK * T::BK;
     splits = (K + k_chunk - 1) / k_chunk;
-    dim3 grid((N + T::BN - 1) / T::BN, (M + T::BM - 1) / T::BM, splits);
-    if (splits == 1) {
-        matmul_2d<T, TA, TB><<<grid, T::THREADS>>>(A, B, C, bias, accumulate, M, N, K, k_chunk, fin);
+    dim3 grid((N + T::BN - 1) / T::BN, (M + T::BM - 1) / T::BM, bt.count * splits);
+    if (splits == 1 && !bt.sum) {
+        matmul_2d<T, TA, TB><<<grid, T::THREADS>>>(A, B, C, bias, accumulate, M, N, K, k_chunk, fin, bt);
     } else {
-        float *parts = parts_buffer((size_t)splits * M * N);
-        matmul_2d<T, TA, TB><<<grid, T::THREADS>>>(A, B, parts, nullptr, false, M, N, K, k_chunk, Finish{});
-        size_t MN = (size_t)M * N;
-        add_parts<<<(unsigned)((MN + THREADS - 1) / THREADS), THREADS>>>(parts, splits, C, bias, accumulate, M, N, fin);
+        size_t MN = (size_t)M * N, outputs = bt.sum ? 1 : bt.count;
+        float *parts = parts_buffer((size_t)bt.count * splits * MN);
+        matmul_2d<T, TA, TB><<<grid, T::THREADS>>>(A, B, parts, nullptr, false, M, N, K, k_chunk, Finish{}, bt);
+        add_parts<<<(unsigned)((outputs * MN + THREADS - 1) / THREADS), THREADS>>>(parts, splits, C, bias, accumulate,
+                                                                                   M, N, fin, bt);
     }
 }
 
@@ -234,23 +264,24 @@ void run(const float *A, const float *B, float *C, const float *bias, bool accum
 //         each part at least 32 long. the readme has the sweep these numbers came from
 //   SPLIT: Small tiles and K in up to 4 parts, whatever the shape, so the test can check
 //         the split path on every shape
+// a batch gets the layout one of its matmuls would get alone
 enum Plan { FIXED, AUTO, SPLIT };
 
 template <bool TA, bool TB>
 void matmul(const float *A, const float *B, float *C, const float *bias, bool accumulate, int M, int N, int K,
-            Plan plan = AUTO, Finish fin = {}) {
+            Plan plan = AUTO, Finish fin = {}, Batch bt = {}) {
     if (plan == FIXED) {
-        run<Big, TA, TB>(A, B, C, bias, accumulate, M, N, K, 1, fin);
+        run<Big, TA, TB>(A, B, C, bias, accumulate, M, N, K, 1, fin, bt);
         return;
     }
     if (plan == SPLIT) {
-        run<Small, TA, TB>(A, B, C, bias, accumulate, M, N, K, std::min(4, (K + 7) / 8), fin);
+        run<Small, TA, TB>(A, B, C, bias, accumulate, M, N, K, std::min(4, (K + 7) / 8), fin, bt);
         return;
     }
     long sms = sm_count();
     long big = (long)((M + 127) / 128) * ((N + 127) / 128);
     if (big >= 8 * sms) {
-        run<Big, TA, TB>(A, B, C, bias, accumulate, M, N, K, 1, fin);
+        run<Big, TA, TB>(A, B, C, bias, accumulate, M, N, K, 1, fin, bt);
         return;
     }
     long small = (long)((M + 63) / 64) * ((N + 63) / 64);
@@ -258,7 +289,7 @@ void matmul(const float *A, const float *B, float *C, const float *bias, bool ac
     if (small < 2 * sms) {
         splits = (int)std::min<long>((2 * sms + small - 1) / small, std::max(1, K / 32));
     }
-    run<Small, TA, TB>(A, B, C, bias, accumulate, M, N, K, splits, fin);
+    run<Small, TA, TB>(A, B, C, bias, accumulate, M, N, K, splits, fin, bt);
 }
 
 // ---- db: column sums ----
@@ -267,9 +298,11 @@ void matmul(const float *A, const float *B, float *C, const float *bias, bool ac
 // threads of a warp take neighbouring columns, so each row is read in one go, and the 8
 // warps take every 8th row. then the 8 partial sums of each column are added in shared
 // memory, always in the same order, so the result doesn't change from run to run
-// with add false it overwrites db instead
-__global__ void column_sum(const float *dy, float *db, int R, int O, bool add) {
+// with add false it overwrites db instead. block row y does the y-th of several, at dy +
+// y * dy_step and db + y * db_step
+__global__ void column_sum(const float *dy, float *db, int R, int O, bool add, size_t dy_step, size_t db_step) {
     __shared__ float part[8][32];
+    dy += blockIdx.y * dy_step, db += blockIdx.y * db_step;
     int c = blockIdx.x * 32 + threadIdx.x;
     float s = 0.0f;
     if (c < O) {
@@ -288,8 +321,9 @@ __global__ void column_sum(const float *dy, float *db, int R, int O, bool add) {
     }
 }
 
-void launch_column_sum(const float *dy, float *db, int R, int O, bool add = true) {
-    column_sum<<<(O + 31) / 32, dim3(32, 8)>>>(dy, db, R, O, add);
+void launch_column_sum(const float *dy, float *db, int R, int O, bool add = true, int count = 1, size_t dy_step = 0,
+                       size_t db_step = 0) {
+    column_sum<<<dim3((O + 31) / 32, count), dim3(32, 8)>>>(dy, db, R, O, add, dy_step, db_step);
 }
 
 // ---- the layer ----
@@ -314,6 +348,28 @@ void backward_with(const float *x, const float *W, const float *dy, float *dx, f
     launch_column_sum(dy, db, R, O);
 }
 
+// count linears that read the same x, like q, k and v, with one launch for each matmul
+// instead of one per layer: layer g's weights are at W + g * p_step and its bias at
+// b + g * p_step (in a model's weight buffer each layer's W and b come right before the
+// next layer's, so both step the same), and its output at y + g * y_step. dy, dW and db
+// step the same way. the results are the same to the bit as count calls of the above
+template <Plan P>
+void forward_many_with(const float *x, const float *W, const float *b, float *y, int count, size_t p_step,
+                       size_t y_step, int R, int I, int O) {
+    matmul<false, false>(x, W, y, b, false, R, O, I, P, {}, Batch{count, 0, p_step, y_step, p_step, false});
+}
+
+template <Plan P>
+void backward_many_with(const float *x, const float *W, const float *dy, float *dx, float *dW, float *db, int count,
+                        size_t p_step, size_t y_step, int R, int I, int O) {
+    // every layer's dy @ W^T adds into the one dx, in order
+    if (dx) {
+        matmul<false, true>(dy, W, dx, nullptr, true, R, I, O, P, {}, Batch{count, y_step, p_step, 0, 0, true});
+    }
+    matmul<true, false>(x, dy, dW, nullptr, true, I, O, R, P, {}, Batch{count, 0, y_step, p_step, 0, false});
+    launch_column_sum(dy, db, R, O, true, count, y_step, p_step);
+}
+
 // what other files use: the matmuls pick their layout by shape
 void linear_forward(const float *x, const float *W, const float *b, float *y, int R, int I, int O) {
     forward_with<AUTO>(x, W, b, y, R, I, O);
@@ -322,6 +378,16 @@ void linear_forward(const float *x, const float *W, const float *b, float *y, in
 void linear_backward(const float *x, const float *W, const float *dy, float *dx, float *dW, float *db, int R, int I,
                      int O) {
     backward_with<AUTO>(x, W, dy, dx, dW, db, R, I, O);
+}
+
+void linear_forward_many(const float *x, const float *W, const float *b, float *y, int count, size_t p_step,
+                         size_t y_step, int R, int I, int O) {
+    forward_many_with<AUTO>(x, W, b, y, count, p_step, y_step, R, I, O);
+}
+
+void linear_backward_many(const float *x, const float *W, const float *dy, float *dx, float *dW, float *db, int count,
+                          size_t p_step, size_t y_step, int R, int I, int O) {
+    backward_many_with<AUTO>(x, W, dy, dx, dW, db, count, p_step, y_step, R, I, O);
 }
 
 // the same with cublasSgemm. cuBLAS stores matrices column by column, so a row-major
@@ -572,6 +638,61 @@ bool check_macrograd(const char *path, Buffers d) {
     return ok;
 }
 
+// count linears on one shape through the batched path, laid out with gaps between them,
+// against the same linears done one at a time with the same plan. the one-at-a-time path
+// is checked above, so every output, gaps and the floats past the end included, has to
+// come out the same to the bit
+template <Plan P>
+bool check_many(int count, int R, int I, int O, Buffers d, std::mt19937 &rng) {
+    size_t p_step = (size_t)I * O + O + 3, y_step = (size_t)R * O + 5;
+    size_t p_n = count * p_step, y_n = count * y_step;
+    auto x = random_vector((size_t)R * I, rng), params = random_vector(p_n, rng), dy = random_vector(y_n, rng);
+    auto dx0 = random_vector((size_t)R * I, rng), grads0 = random_vector(p_n, rng);
+    for (size_t k = 0; k < p_n; k++) {
+        if (k % p_step >= (size_t)I * O + O) grads0[k] = NAN;  // the gaps
+    }
+    std::vector<float> got[2][3];
+    for (int way = 0; way < 2; way++) {
+        upload(d.x, x);
+        upload(d.W, params);
+        upload(d.dy, dy);
+        upload(d.dx, dx0);
+        upload(d.dW, grads0);
+        CUDA_CHECK(cudaMemset(d.y, 0xff, CAP * sizeof(float)));
+        const float *b = d.W + (size_t)I * O;
+        float *db = d.dW + (size_t)I * O;
+        if (way == 0) {
+            forward_many_with<P>(d.x, d.W, b, d.y, count, p_step, y_step, R, I, O);
+            backward_many_with<P>(d.x, d.W, d.dy, d.dx, d.dW, db, count, p_step, y_step, R, I, O);
+        } else {
+            for (int g = 0; g < count; g++) {
+                forward_with<P>(d.x, d.W + g * p_step, b + g * p_step, d.y + g * y_step, R, I, O);
+            }
+            for (int g = 0; g < count; g++) {
+                backward_with<P>(d.x, d.W + g * p_step, d.dy + g * y_step, d.dx, d.dW + g * p_step, db + g * p_step,
+                                 R, I, O);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        bool untouched = true;
+        got[way][0] = download(d.y, y_n + PAST, &untouched);
+        got[way][1] = download(d.dx, (size_t)R * I + PAST, &untouched);
+        got[way][2] = download(d.dW, p_n + PAST, &untouched);
+    }
+    bool ok = true;
+    const char *what[] = {"y", "dx", "dW and db"};
+    auto bytes = [](const std::vector<float> &v) { return reinterpret_cast<const unsigned char *>(v.data()); };
+    for (int k = 0; k < 3; k++) {
+        size_t n = got[0][k].size() * sizeof(float);
+        if (!std::equal(bytes(got[0][k]), bytes(got[0][k]) + n, bytes(got[1][k]))) {
+            printf("  %d of %d x %d -> %d, %s: batched %s differs from one at a time\n", count, R, I, O, NAMES[P],
+                   what[k]);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 // the test. a program that includes this file for its kernels defines
 // MACROGRAD_NO_MAIN first, like mnist/train_mlp.cu
 #ifndef MACROGRAD_NO_MAIN
@@ -602,6 +723,20 @@ int main() {
     printf("shapes: %s\n", shapes_ok ? "ok" : "WRONG");
     ok = ok && shapes_ok;
 
+    // batches: the gpt's q, k, v and gate, up shapes, and some that split K or don't fill a block
+    int many[][3] = {{1, 1, 1}, {7, 1, 9}, {128, 32, 32}, {128, 32, 85}, {129, 127, 9}, {130, 17, 300},
+                     {16, 5000, 16}, {65, 999, 63}};
+    bool many_ok = true;
+    for (auto &s : many) {
+        for (int count : {2, 3}) {
+            many_ok = check_many<FIXED>(count, s[0], s[1], s[2], d, rng) && many_ok;
+            many_ok = check_many<AUTO>(count, s[0], s[1], s[2], d, rng) && many_ok;
+            many_ok = check_many<SPLIT>(count, s[0], s[1], s[2], d, rng) && many_ok;
+        }
+    }
+    printf("batches, the same to the bit as one at a time: %s\n", many_ok ? "ok" : "WRONG");
+    ok = ok && many_ok;
+
     // timing. each pass is matmuls of 2 R I O flops: one forward, two backward
     printf("\n%-20s %-8s %-11s %-9s %-11s %-9s\n", "rows x in -> out", "version", "forward ms", "GFLOPS",
            "backward ms", "GFLOPS");
@@ -617,6 +752,31 @@ int main() {
             printf("%-20s %-8s %-11.4f %-9.1f %-11.4f %-9.1f\n", v == 0 ? shape : "", NAMES[v], f_ms,
                    flops / (f_ms * 1e-3) / 1e9, b_ms, 2 * flops / (b_ms * 1e-3) / 1e9);
         }
+    }
+
+    // a batch against one linear at a time, on the gpt's shapes: the default size's q, k, v
+    // (3 of 128 x 32 -> 32) and gate and up (2 of 128 x 32 -> 85), and the same in the
+    // 4-layer model with dim 128 and 32 x 64 characters
+    printf("\n%-24s %-14s %-11s %-11s\n", "linears", "", "forward ms", "backward ms");
+    int gpt_shapes[][4] = {{3, 128, 32, 32}, {2, 128, 32, 85}, {3, 2048, 128, 128}, {2, 2048, 128, 341}};
+    for (auto &s : gpt_shapes) {
+        int count = s[0], R = s[1], I = s[2], O = s[3];
+        size_t p_step = (size_t)I * O + O, y_step = (size_t)R * O;
+        float sep_f = time_ms([&] {
+            for (int g = 0; g < count; g++) linear_forward(d.x, d.W + g * p_step, d.b, d.y + g * y_step, R, I, O);
+        });
+        float sep_b = time_ms([&] {
+            for (int g = 0; g < count; g++) {
+                linear_backward(d.x, d.W + g * p_step, d.dy + g * y_step, d.dx, d.dW + g * p_step, d.db, R, I, O);
+            }
+        });
+        float many_f = time_ms([&] { linear_forward_many(d.x, d.W, d.b, d.y, count, p_step, y_step, R, I, O); });
+        float many_b = time_ms(
+            [&] { linear_backward_many(d.x, d.W, d.dy, d.dx, d.dW, d.db, count, p_step, y_step, R, I, O); });
+        char shape[40];
+        snprintf(shape, sizeof shape, "%d of %d x %d -> %d", count, R, I, O);
+        printf("%-24s %-14s %-11.4f %-11.4f\n", shape, "one at a time", sep_f, sep_b);
+        printf("%-24s %-14s %-11.4f %-11.4f\n", "", "batched", many_f, many_b);
     }
 
     CUBLAS_CHECK(cublasDestroy(g_cublas));

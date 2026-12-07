@@ -39,6 +39,8 @@
 //   -DGPT_T=64 -DGPT_D=128 ...  other sizes, when building: T, D, H (heads) and B
 //   --naive-attention           uses the per-head matmuls of attention.cu and
 //                               attention_backward.cu instead of attention_small.cu
+//   --separate-linears          one launch per linear for q, k and v (and gate and up)
+//                               instead of one for all three
 //
 // needs data/tinyshakespeare.txt (macrograd's datasets/tinyshakespeare.txt, or
 // https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt).
@@ -93,6 +95,9 @@ namespace lin = attb::naive::lin;
 
 // --naive-attention uses attention.cu's and attention_backward.cu's per-head matmuls instead
 bool g_naive_attention = false;
+// --separate-linears launches q, k and v's linears (and gate and up's) one at a time, as
+// before they were batched
+bool g_separate_linears = false;
 // --defaults trains train_gpt.py's default model instead of the LLaMA-style one: learned
 // positions added to the input, layer norm, and a gelu MLP 4 * D wide
 bool g_llama = true;
@@ -436,6 +441,12 @@ struct Gpt {
     size_t g_size;
     opt::AdamW adam{LR, 0.9, 0.999, 1e-8, WEIGHT_DECAY};
     Parts *parts = nullptr;
+    // q, k and v read the same input, so their linears go through linear.cu's batched path,
+    // one launch per matmul for all three, as do gate and up's. that needs each group evenly
+    // spaced. the weights are, since Model lays them out as wq bq wk bk wv bv (and wg bg wu
+    // bu), and so are their gradients in dw. the activations and their gradients are
+    // allocated next to each other below
+    bool batched = !g_separate_linears;
     void mark(const char *name) {
         if (parts) parts->mark(name);
     }
@@ -464,10 +475,10 @@ struct Gpt {
                           at("bo"), at("ln2"), at("ln2b"), at("wg"), at("bg"), at("wu"), at("bu"), at("wd"), at("bd"),
                           at("w1"), at("b1"), at("w2"), at("b2")});
             BlockA a;
-            float **nd[] = {&a.h1, &a.q, &a.k, &a.v, &a.qh, &a.kh, &a.vh, &a.qr, &a.kr, &a.att, &a.o, &a.x_mid, &a.h2, &a.out};
+            float **nd[] = {&a.h1, &a.qh, &a.kh, &a.vh, &a.qr, &a.kr, &a.att, &a.o, &a.x_mid, &a.h2, &a.out};
             for (auto p : nd) *p = alloc(N * D);
-            float **nf[] = {&a.gp, &a.up, &a.s};
-            for (auto p : nf) *p = alloc((size_t)N * FH);
+            a.q = alloc(3 * N * D), a.k = a.q + N * D, a.v = a.k + N * D;
+            a.gp = alloc(2 * (size_t)N * FH), a.up = a.gp + (size_t)N * FH, a.s = alloc((size_t)N * FH);
             a.mean1 = alloc(N), a.r1 = alloc(N), a.mean2 = alloc(N), a.r2 = alloc(N);
             ba.push_back(a);
         }
@@ -478,6 +489,7 @@ struct Gpt {
         bg.resize(g_layers);
         dx.resize(g_layers + 1);
         for (int l = 0; l <= g_layers; l++) parts_of_g.push_back({&dx[l], N * D});
+        // dq, dk, dv one after another, and dgp, dup
         for (auto &G : bg) {
             float **nd[] = {&G.dh1, &G.dq, &G.dk, &G.dv, &G.dqh, &G.dkh, &G.dvh, &G.dqr, &G.dkr, &G.datt, &G.dO, &G.dmid, &G.dh2};
             for (auto p : nd) parts_of_g.push_back({p, N * D});
@@ -517,9 +529,13 @@ struct Gpt {
         mark("norm");
         norm_forward(x, p.ln1, p.ln1b, a.h1, a.mean1, a.r1);
         mark("q, k, v linear");
-        lin::linear_forward(a.h1, W(p.wq), W(p.bq), a.q, N, D, D);
-        lin::linear_forward(a.h1, W(p.wk), W(p.bk), a.k, N, D, D);
-        lin::linear_forward(a.h1, W(p.wv), W(p.bv), a.v, N, D, D);
+        if (batched) {
+            lin::linear_forward_many(a.h1, W(p.wq), W(p.bq), a.q, 3, p.wk - p.wq, N * D, N, D, D);
+        } else {
+            lin::linear_forward(a.h1, W(p.wq), W(p.bq), a.q, N, D, D);
+            lin::linear_forward(a.h1, W(p.wk), W(p.bk), a.k, N, D, D);
+            lin::linear_forward(a.h1, W(p.wv), W(p.bv), a.v, N, D, D);
+        }
         mark("heads apart and together, rope");
         split_heads(a.q, a.qh), split_heads(a.k, a.kh), split_heads(a.v, a.vh);
         // the default model has no rope: attention gets the heads as they are
@@ -544,8 +560,12 @@ struct Gpt {
         norm_forward(a.x_mid, p.ln2, p.ln2b, a.h2, a.mean2, a.r2);
         if (g_llama) {
             mark("gate and up linear");
-            lin::linear_forward(a.h2, W(p.wg), W(p.bg), a.gp, N, D, F);
-            lin::linear_forward(a.h2, W(p.wu), W(p.bu), a.up, N, D, F);
+            if (batched) {
+                lin::linear_forward_many(a.h2, W(p.wg), W(p.bg), a.gp, 2, p.wu - p.wg, (size_t)N * FH, N, D, F);
+            } else {
+                lin::linear_forward(a.h2, W(p.wg), W(p.bg), a.gp, N, D, F);
+                lin::linear_forward(a.h2, W(p.wu), W(p.bu), a.up, N, D, F);
+            }
             mark("swiglu gate");
             sw::swiglu_gate(a.gp, a.up, a.s, (size_t)N * F);
             mark("down linear and residual");
@@ -578,8 +598,13 @@ struct Gpt {
             mark("swiglu gate");
             sw::swiglu_gate_backward(a.gp, a.up, G.ds, G.dgp, G.dup, (size_t)N * F);
             mark("gate and up linear");
-            lin::linear_backward(a.h2, W(p.wg), G.dgp, G.dh2, dW(p.wg), dW(p.bg), N, D, F);
-            lin::linear_backward(a.h2, W(p.wu), G.dup, G.dh2, dW(p.wu), dW(p.bu), N, D, F);
+            if (batched) {
+                lin::linear_backward_many(a.h2, W(p.wg), G.dgp, G.dh2, dW(p.wg), dW(p.bg), 2, p.wu - p.wg,
+                                          (size_t)N * FH, N, D, F);
+            } else {
+                lin::linear_backward(a.h2, W(p.wg), G.dgp, G.dh2, dW(p.wg), dW(p.bg), N, D, F);
+                lin::linear_backward(a.h2, W(p.wu), G.dup, G.dh2, dW(p.wu), dW(p.bu), N, D, F);
+            }
         } else {
             mark("mlp second linear and residual");
             CUDA_CHECK(cudaMemcpyAsync(G.dmid, dout, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -613,9 +638,13 @@ struct Gpt {
         }
         merge_heads(G.dqh, G.dq), merge_heads(G.dkh, G.dk), merge_heads(G.dvh, G.dv);
         mark("q, k, v linear");
-        lin::linear_backward(a.h1, W(p.wq), G.dq, G.dh1, dW(p.wq), dW(p.bq), N, D, D);
-        lin::linear_backward(a.h1, W(p.wk), G.dk, G.dh1, dW(p.wk), dW(p.bk), N, D, D);
-        lin::linear_backward(a.h1, W(p.wv), G.dv, G.dh1, dW(p.wv), dW(p.bv), N, D, D);
+        if (batched) {
+            lin::linear_backward_many(a.h1, W(p.wq), G.dq, G.dh1, dW(p.wq), dW(p.bq), 3, p.wk - p.wq, N * D, N, D, D);
+        } else {
+            lin::linear_backward(a.h1, W(p.wq), G.dq, G.dh1, dW(p.wq), dW(p.bq), N, D, D);
+            lin::linear_backward(a.h1, W(p.wk), G.dk, G.dh1, dW(p.wk), dW(p.bk), N, D, D);
+            lin::linear_backward(a.h1, W(p.wv), G.dv, G.dh1, dW(p.wv), dW(p.bv), N, D, D);
+        }
         mark("norm");
         norm_backward(x, p.ln1, p.ln1b, G.dh1, a.mean1, a.r1, din);
     }
@@ -744,8 +773,13 @@ int check(const Text &text, const Model &model) {
     printf("lr schedule, largest difference from macrograd's: %.2e of the lr, %s\n", lr_diff, good ? "ok" : "WRONG");
     ok = ok && good;
 
-    // the first steps, on the first batches
-    Gpt gpt(model, text.vocab, w0);
+    // the first steps, on the first batches. a second copy runs the linears one at a time
+    // alongside: the batched ones do the same arithmetic, so its gradients and losses have
+    // to be the same to the bit
+    Gpt gpt(model, text.vocab, w0), sep(model, text.vocab, w0);
+    gpt.batched = true, sep.batched = false;
+    bool same_bits = true;
+    std::vector<float> g_batched(model.total), g_sep(model.total);
     PyRandom rng(2);
     int *d_ids, *d_tg;
     CUDA_CHECK(cudaMalloc(&d_ids, N * sizeof(int)));
@@ -759,6 +793,11 @@ int check(const Text &text, const Model &model) {
         CUDA_CHECK(cudaMemcpy(d_tg, tg, sizeof(tg), cudaMemcpyHostToDevice));
         gpt.forward(d_ids, d_tg);
         gpt.backward(d_ids, d_tg);
+        sep.forward(d_ids, d_tg);
+        sep.backward(d_ids, d_tg);
+        CUDA_CHECK(cudaMemcpy(g_batched.data(), gpt.dw, model.total * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_sep.data(), sep.dw, model.total * sizeof(float), cudaMemcpyDeviceToHost));
+        same_bits = same_bits && !memcmp(g_batched.data(), g_sep.data(), model.total * sizeof(float));
         if (step == 1) {
             std::vector<float> grads(model.total);
             CUDA_CHECK(cudaMemcpy(grads.data(), gpt.dw, model.total * sizeof(float), cudaMemcpyDeviceToHost));
@@ -788,8 +827,11 @@ int check(const Text &text, const Model &model) {
             ok = ok && good_g;
         }
         gpt.update(step);
-        float got;
+        sep.update(step);
+        float got, got_sep;
         CUDA_CHECK(cudaMemcpy(&got, gpt.loss, sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&got_sep, sep.loss, sizeof(float), cudaMemcpyDeviceToHost));
+        same_bits = same_bits && !memcmp(&got, &got_sep, sizeof(float));
         std::istringstream line(steps.at(step - 1));
         int s;
         double want;
@@ -800,6 +842,9 @@ int check(const Text &text, const Model &model) {
     good = loss_diff < 1e-4;
     printf("largest loss difference %.2e, %s\n", loss_diff, good ? "ok" : "WRONG");
     ok = ok && good;
+    printf("\nbatched linears against one at a time, %d steps of gradients and losses: %s\n", CHECK_STEPS,
+           same_bits ? "the same to the bit" : "DIFFERENT");
+    ok = ok && same_bits;
     printf("\n%s\n", ok ? "all ok" : "SOMETHING IS WRONG");
     return ok ? 0 : 1;
 }
@@ -1077,6 +1122,7 @@ int main(int argc, char **argv) {
         checking = checking || !strcmp(argv[i], "--check");
         parts = parts || !strcmp(argv[i], "--breakdown");
         g_naive_attention = g_naive_attention || !strcmp(argv[i], "--naive-attention");
+        g_separate_linears = g_separate_linears || !strcmp(argv[i], "--separate-linears");
         g_llama = g_llama && strcmp(argv[i], "--defaults");
         if (!strcmp(argv[i], "--layers") && i + 1 < argc) g_layers = atoi(argv[++i]);
     }
@@ -1091,6 +1137,7 @@ int main(int argc, char **argv) {
     printf("%d x %d characters, dim %d, %d heads, %d layer%s\n", B, T, D, H, g_layers, g_layers > 1 ? "s" : "");
     printf("model: %s\n", g_llama ? "LLaMA-style (rope, rms norm, swiglu)" : "train_gpt.py's defaults (learned positions, layer norm, gelu MLP)");
     printf("attention: %s\n", g_naive_attention ? "naive, per head" : "attention_small, all heads at once");
+    printf("linears: %s\n", g_separate_linears ? "one launch each" : "q, k, v (and gate, up) batched");
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     printf("gpu: %s, %d SMs\n", prop.name, prop.multiProcessorCount);
