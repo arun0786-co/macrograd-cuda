@@ -856,6 +856,26 @@ int check(const Text &text, const Model &model) {
            same_bits ? "the same to the bit" : "DIFFERENT");
     ok = ok && same_bits;
 
+    // writing text runs one sequence alone. each sequence of the last batch, run alone, has
+    // to give the scores it got in the batch; matmuls with fewer rows may add up in another
+    // order, so the same to rounding
+    int V = text.vocab;
+    std::vector<float> all((size_t)N * V), alone((size_t)T * V);
+    gpt.forward(d_ids, d_tg);
+    CUDA_CHECK(cudaMemcpy(all.data(), gpt.logits, all.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    double worst_alone = 0.0;
+    bool alone_bits = true;
+    for (int b = 0; b < B; b++) {
+        gpt.forward(d_ids + b * T, d_tg + b * T, 1);
+        CUDA_CHECK(cudaMemcpy(alone.data(), gpt.logits, alone.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        const float *in_batch = all.data() + (size_t)b * T * V;
+        alone_bits = alone_bits && !memcmp(alone.data(), in_batch, alone.size() * sizeof(float));
+        for (size_t i = 0; i < alone.size(); i++) worst_alone = std::max(worst_alone, (double)fabs(alone[i] - in_batch[i]));
+    }
+    good = worst_alone < 1e-5;
+    printf("each sequence alone against the batch, largest score difference %.1e%s, %s\n", worst_alone,
+           alone_bits ? " (the same to the bit)" : "", good ? "ok" : "WRONG");
+    ok = ok && good;
     printf("\n%s\n", ok ? "all ok" : "SOMETHING IS WRONG");
     return ok ? 0 : 1;
 }
