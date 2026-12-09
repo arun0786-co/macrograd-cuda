@@ -318,11 +318,12 @@ struct Model {
 
 // ---- kernels of its own: heads apart and back together ----
 
-// (B, T, H, HD), which is (N, D), to (B, H, T, HD) for SPLIT, and back for !SPLIT
+// (B, T, H, HD), which is (N, D), to (B, H, T, HD) for SPLIT, and back for !SPLIT. n is
+// N * D, or less when fewer sequences go through
 template <bool SPLIT>
-__global__ void heads_kernel(const float *in, float *out) {
+__global__ void heads_kernel(const float *in, float *out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= N * D) {
+    if (i >= n) {
         return;
     }
     int c = i % HD, h = (i / HD) % H, t = (i / D) % T, b = i / (T * D);
@@ -336,9 +337,9 @@ __global__ void heads_kernel(const float *in, float *out) {
 
 // the default model's learned positions: row n of x gets pos[n % T] added, and backward
 // adds up each position's rows over the batch, in a fixed order
-__global__ void add_positions(float *x, const float *pos) {
+__global__ void add_positions(float *x, const float *pos, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N * D) {
+    if (i < n) {
         x[i] += pos[i % (T * D)];
     }
 }
@@ -352,8 +353,12 @@ __global__ void positions_backward(const float *dx, float *dpos) {
     }
 }
 
-void split_heads(const float *in, float *out) { heads_kernel<true><<<(N * D + THREADS - 1) / THREADS, THREADS>>>(in, out); }
-void merge_heads(const float *in, float *out) { heads_kernel<false><<<(N * D + THREADS - 1) / THREADS, THREADS>>>(in, out); }
+void split_heads(const float *in, float *out, int rows = N) {
+    heads_kernel<true><<<(rows * D + THREADS - 1) / THREADS, THREADS>>>(in, out, rows * D);
+}
+void merge_heads(const float *in, float *out, int rows = N) {
+    heads_kernel<false><<<(rows * D + THREADS - 1) / THREADS, THREADS>>>(in, out, rows * D);
+}
 
 // the lr of step 1, 2, ..., STEPS: the cosine schedule, which moves on after each step
 double lr_at(int step) { return LR * (1.0 + cos(M_PI * (step - 1) / STEPS)) / 2.0; }
@@ -504,11 +509,11 @@ struct Gpt {
     }
 
     // rms norm with gamma, or layer norm with gamma and beta
-    void norm_forward(const float *x, size_t gamma, size_t beta, float *y, float *mean, float *rstd) {
+    void norm_forward(const float *x, size_t gamma, size_t beta, float *y, float *mean, float *rstd, int rows) {
         if (g_llama) {
-            rms::rms_norm_forward(x, W(gamma), y, rstd, N, D);
+            rms::rms_norm_forward(x, W(gamma), y, rstd, rows, D);
         } else {
-            lnorm::layer_norm_forward(x, W(gamma), W(beta), y, mean, rstd, N, D);
+            lnorm::layer_norm_forward(x, W(gamma), W(beta), y, mean, rstd, rows, D);
         }
     }
     void norm_backward(const float *x, size_t gamma, size_t beta, const float *dy, const float *mean,
@@ -522,64 +527,67 @@ struct Gpt {
     static int blocks(size_t n) { return (int)((n + THREADS - 1) / THREADS); }
     const float *block_input(int l) const { return l == 0 ? x0 : ba[l - 1].out; }
 
-    void block_forward(int l) {
+    // the first seqs sequences of the batch, R = seqs * T rows
+    void block_forward(int l, int seqs) {
+        int R = seqs * T;
         const BlockW &p = bw[l];
         BlockA &a = ba[l];
         const float *x = block_input(l);
         mark("norm");
-        norm_forward(x, p.ln1, p.ln1b, a.h1, a.mean1, a.r1);
+        norm_forward(x, p.ln1, p.ln1b, a.h1, a.mean1, a.r1, R);
         mark("q, k, v linear");
         if (batched) {
-            lin::linear_forward_many(a.h1, W(p.wq), W(p.bq), a.q, 3, p.wk - p.wq, N * D, N, D, D);
+            // the step from q's output to k's is the buffers' gap, N * D, however many rows run
+            lin::linear_forward_many(a.h1, W(p.wq), W(p.bq), a.q, 3, p.wk - p.wq, N * D, R, D, D);
         } else {
-            lin::linear_forward(a.h1, W(p.wq), W(p.bq), a.q, N, D, D);
-            lin::linear_forward(a.h1, W(p.wk), W(p.bk), a.k, N, D, D);
-            lin::linear_forward(a.h1, W(p.wv), W(p.bv), a.v, N, D, D);
+            lin::linear_forward(a.h1, W(p.wq), W(p.bq), a.q, R, D, D);
+            lin::linear_forward(a.h1, W(p.wk), W(p.bk), a.k, R, D, D);
+            lin::linear_forward(a.h1, W(p.wv), W(p.bv), a.v, R, D, D);
         }
         mark("heads apart and together, rope");
-        split_heads(a.q, a.qh), split_heads(a.k, a.kh), split_heads(a.v, a.vh);
+        split_heads(a.q, a.qh, R), split_heads(a.k, a.kh, R), split_heads(a.v, a.vh, R);
         // the default model has no rope: attention gets the heads as they are
         const float *qa = g_llama ? a.qr : a.qh, *ka = g_llama ? a.kr : a.kh;
         if (g_llama) {
-            rp::rope_forward(a.qh, a.qr, rope, (size_t)B * H * T, T, HD);
-            rp::rope_forward(a.kh, a.kr, rope, (size_t)B * H * T, T, HD);
+            rp::rope_forward(a.qh, a.qr, rope, (size_t)seqs * H * T, T, HD);
+            rp::rope_forward(a.kh, a.kr, rope, (size_t)seqs * H * T, T, HD);
         }
         mark("attention");
         if (g_naive_attention) {
-            attb::naive::attention_naive(qa, ka, a.vh, S, a.att, B * H, T, T, HD, HD, true);
+            attb::naive::attention_naive(qa, ka, a.vh, S, a.att, seqs * H, T, T, HD, HD, true);
         } else {
-            small::attention_small(qa, ka, a.vh, nullptr, a.att, B * H, T, T, HD, HD, true);
+            small::attention_small(qa, ka, a.vh, nullptr, a.att, seqs * H, T, T, HD, HD, true);
         }
         mark("heads apart and together, rope");
-        merge_heads(a.att, a.o);
+        merge_heads(a.att, a.o, R);
         mark("out linear and residual");
         // x_mid = x + o @ Wo + bo: the matmul adds into a copy of x
-        CUDA_CHECK(cudaMemcpyAsync(a.x_mid, x, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
-        lin::matmul<false, false>(a.o, W(p.wo), a.x_mid, W(p.bo), true, N, D, D);
+        CUDA_CHECK(cudaMemcpyAsync(a.x_mid, x, R * D * sizeof(float), cudaMemcpyDeviceToDevice));
+        lin::matmul<false, false>(a.o, W(p.wo), a.x_mid, W(p.bo), true, R, D, D);
         mark("norm");
-        norm_forward(a.x_mid, p.ln2, p.ln2b, a.h2, a.mean2, a.r2);
+        norm_forward(a.x_mid, p.ln2, p.ln2b, a.h2, a.mean2, a.r2, R);
         if (g_llama) {
             mark("gate and up linear");
             if (batched) {
-                lin::linear_forward_many(a.h2, W(p.wg), W(p.bg), a.gp, 2, p.wu - p.wg, (size_t)N * FH, N, D, F);
+                lin::linear_forward_many(a.h2, W(p.wg), W(p.bg), a.gp, 2, p.wu - p.wg, (size_t)N * FH, R, D, F);
             } else {
-                lin::linear_forward(a.h2, W(p.wg), W(p.bg), a.gp, N, D, F);
-                lin::linear_forward(a.h2, W(p.wu), W(p.bu), a.up, N, D, F);
+                lin::linear_forward(a.h2, W(p.wg), W(p.bg), a.gp, R, D, F);
+                lin::linear_forward(a.h2, W(p.wu), W(p.bu), a.up, R, D, F);
             }
             mark("swiglu gate");
-            sw::swiglu_gate(a.gp, a.up, a.s, (size_t)N * F);
+            sw::swiglu_gate(a.gp, a.up, a.s, (size_t)R * F);
             mark("down linear and residual");
-            CUDA_CHECK(cudaMemcpyAsync(a.out, a.x_mid, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
-            lin::matmul<false, false>(a.s, W(p.wd), a.out, W(p.bd), true, N, D, F);
+            CUDA_CHECK(cudaMemcpyAsync(a.out, a.x_mid, R * D * sizeof(float), cudaMemcpyDeviceToDevice));
+            lin::matmul<false, false>(a.s, W(p.wd), a.out, W(p.bd), true, R, D, F);
         } else {
             // out = x_mid + gelu(h2 @ W1 + b1) @ W2 + b2
             mark("mlp first linear");
-            lin::linear_forward(a.h2, W(p.w1), W(p.b1), a.gp, N, D, HID);
+            lin::linear_forward(a.h2, W(p.w1), W(p.b1), a.gp, R, D, HID);
             mark("gelu");
-            sw::ew::launch_forward<sw::ew::Gelu>(a.gp, nullptr, a.s, N * HID, blocks(N * HID));
+            sw::ew::launch_forward<sw::ew::Gelu>(a.gp, nullptr, a.s, R * HID, blocks(R * HID));
             mark("mlp second linear and residual");
-            CUDA_CHECK(cudaMemcpyAsync(a.out, a.x_mid, N * D * sizeof(float), cudaMemcpyDeviceToDevice));
-            lin::matmul<false, false>(a.s, W(p.w2), a.out, W(p.b2), true, N, D, HID);
+            CUDA_CHECK(cudaMemcpyAsync(a.out, a.x_mid, R * D * sizeof(float), cudaMemcpyDeviceToDevice));
+            lin::matmul<false, false>(a.s, W(p.w2), a.out, W(p.b2), true, R, D, HID);
         }
     }
 
@@ -649,20 +657,22 @@ struct Gpt {
         norm_backward(x, p.ln1, p.ln1b, G.dh1, a.mean1, a.r1, din);
     }
 
-    // the loss of one batch into *loss; ids and targets on the GPU
-    void forward(const int *ids, const int *targets) {
+    // the loss of one batch into *loss; ids and targets on the GPU. seqs < B runs only the
+    // first seqs sequences, which is all writing text needs: no row reads another sequence's
+    void forward(const int *ids, const int *targets, int seqs = B) {
+        int R = seqs * T;
         mark("embedding");
-        emb::embedding_forward(W("tok"), ids, x0, V, D, N);
+        emb::embedding_forward(W("tok"), ids, x0, V, D, R);
         if (!g_llama) {
-            add_positions<<<blocks(N * D), THREADS>>>(x0, W("pos"));
+            add_positions<<<blocks(R * D), THREADS>>>(x0, W("pos"), R * D);
         }
-        for (int l = 0; l < g_layers; l++) block_forward(l);
+        for (int l = 0; l < g_layers; l++) block_forward(l, seqs);
         mark("norm");
-        norm_forward(ba.back().out, m["lnf"].offset, g_llama ? 0 : m["lnfb"].offset, h3, mean3, r3);
+        norm_forward(ba.back().out, m["lnf"].offset, g_llama ? 0 : m["lnfb"].offset, h3, mean3, r3, R);
         mark("head linear");
-        lin::linear_forward(h3, W("wh"), W("bh"), logits, N, D, V);
+        lin::linear_forward(h3, W("wh"), W("bh"), logits, R, D, V);
         mark("cross entropy");
-        xent::cross_entropy(logits, targets, row_loss, stats, loss, N, V);
+        xent::cross_entropy(logits, targets, row_loss, stats, loss, R, V);
     }
 
     // the gradients of *loss into dw, in the reverse order of forward
@@ -845,6 +855,7 @@ int check(const Text &text, const Model &model) {
     printf("\nbatched linears against one at a time, %d steps of gradients and losses: %s\n", CHECK_STEPS,
            same_bits ? "the same to the bit" : "DIFFERENT");
     ok = ok && same_bits;
+
     printf("\n%s\n", ok ? "all ok" : "SOMETHING IS WRONG");
     return ok ? 0 : 1;
 }
