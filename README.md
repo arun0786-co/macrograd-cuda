@@ -821,6 +821,24 @@ Each matmul in a batch gets the tile size and `K` split it would get alone, so e
 
 18 of the 19 deliberate bugs I put into copies of `linear.cu` and `train_gpt.cu` fail the tests. In `linear.cu`: the step left off A, B, C, the bias, or `dy` in the column sums, the column sums done for the first layer only, the split count worked out without the batch, the parts added in the wrong order, what `C` held added twice, a sum written straight to `C`, and only the first output finished. In `train_gpt.cu`: two of the three layers forward or backward, the wrong weight step, the wrong step between gate's and up's outputs, all three backwards reading `dq`, gate and up giving nothing to `dx`, and `up` allocated apart from `gate`. The one that gets through sizes the split parts buffer for one matmul instead of the batch. The buffer only grows, and the test's earlier shapes had already made it big enough, so the writes past the size asked for landed in memory the buffer owned.
 
+### Char GPT: writing with one sequence
+
+Writing text used to put the window in the first row of a whole training batch and run all of it, to read one row of scores. `forward` now takes how many sequences to run, and writing runs one: the first `T` rows, with every kernel given that many rows, heads or values. Nothing in the forward pass mixes sequences, so the rows that run come out as they would in the batch. Training, the val loss, the check's steps and `--breakdown` still run all `B`. The step from the `q` output to `k` and `v` (and from gate to up) stays the gap between their buffers, `N * D`, however many rows run.
+
+- `./build/train_gpt --check` now also runs each of the 8 sequences of the last check batch on its own and compares its scores with the same rows of the whole batch. For the LLaMA-style, default and 2-layer models, with `--naive-attention` and with `--separate-linears`, they are the same to the bit. The macrograd checks pass as before.
+- Full runs print the same 15 lines as before and write the same 300 characters, for the LLaMA-style, default, 2-layer and big models.
+
+| Writing 300 characters | Whole batch | One sequence |
+|---|---|---|
+| LLaMA-style | 30.0 ms | 27.6 to 27.7 ms |
+| defaults | 29.6 to 29.9 | 27.1 to 27.3 |
+| 2 layers | 51.9 to 52.2 | 47.2 |
+| 4 layers, dim 128, T 64, batch 32 | 1600 | 247 |
+
+(two runs of each small model and one of the big one, master against this branch.) The small models gain 8 to 10%: a batch of 8 windows of 16 is little work, and most of each character's 0.09 ms is launches and waiting for its scores to come back to the CPU. The big model writes 6.5 times faster, since each character now runs one window of 64 instead of 32.
+
+All 9 deliberate bugs I put into copies of `train_gpt.cu` fail the check: the step between the `q`, `k`, `v` outputs or between gate's and up's taken from the rows that run, the heads merged for `seqs` rows instead of `seqs * T`, attention run for `seqs` heads instead of `seqs * H`, rope on one head's worth of rows, the swiglu gate over `D` columns instead of `F`, and the norm, the residual copy or the head linear done for `T` rows only. The first two are caught only by the new comparison: with the whole batch, the rows that run fill the buffers, so the two steps are the same.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
