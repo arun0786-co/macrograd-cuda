@@ -897,8 +897,8 @@ struct Run {
 
 // train_gpt.py's generate: the model reads the last T characters (fewer at first) and
 // macrograd's sample picks the next one from its scores at the last of them, with
-// temperature, from rng. the window goes in row 0 of a normal batch at positions 0 .. L-1;
-// attention is causal, so what's after it in the row doesn't change those scores. the
+// temperature, from rng. the window goes in at positions 0 .. L-1 of one sequence, which
+// runs alone; attention is causal, so what's after it doesn't change those scores. the
 // draw is sample's, on the CPU in double: the 65 probabilities laid end to end and the one
 // a uniform u lands in. with rope, macrograd keeps a cache of keys and values instead of
 // reading the window again, which with one layer is the same computation
@@ -907,11 +907,11 @@ std::string generate(Gpt &gpt, const Text &text, PyRandom &rng, const std::strin
     std::vector<int> ids;
     for (char c : prompt) ids.push_back((int)text.chars.find(c));
     int *d_in, *d_tg;
-    CUDA_CHECK(cudaMalloc(&d_in, N * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_tg, N * sizeof(int)));
-    CUDA_CHECK(cudaMemset(d_tg, 0, N * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_in, T * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_tg, T * sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_tg, 0, T * sizeof(int)));
     int V = text.vocab;
-    std::vector<int> in(N, 0);
+    std::vector<int> in(T, 0);
     std::vector<float> scores(V);
     std::vector<double> p(V);
     cudaEvent_t start, stop;
@@ -921,8 +921,8 @@ std::string generate(Gpt &gpt, const Text &text, PyRandom &rng, const std::strin
     for (int n = 0; n < length; n++) {
         int L = std::min<int>(T, ids.size());
         for (int t = 0; t < L; t++) in[t] = ids[ids.size() - L + t];
-        CUDA_CHECK(cudaMemcpy(d_in, in.data(), N * sizeof(int), cudaMemcpyHostToDevice));
-        gpt.forward(d_in, d_tg);
+        CUDA_CHECK(cudaMemcpy(d_in, in.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+        gpt.forward(d_in, d_tg, 1);
         CUDA_CHECK(cudaMemcpy(scores.data(), gpt.logits + (size_t)(L - 1) * V, V * sizeof(float),
                               cudaMemcpyDeviceToHost));
         // softmax(z / temperature), then the draw
