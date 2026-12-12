@@ -527,9 +527,8 @@ struct Gpt {
     static int blocks(size_t n) { return (int)((n + THREADS - 1) / THREADS); }
     const float *block_input(int l) const { return l == 0 ? x0 : ba[l - 1].out; }
 
-    // the first seqs sequences of the batch, R = seqs * T rows
-    void block_forward(int l, int seqs) {
-        int R = seqs * T;
+    // norm and the q, k, v linears of block l, for R rows
+    void qkv_forward(int l, int R) {
         const BlockW &p = bw[l];
         BlockA &a = ba[l];
         const float *x = block_input(l);
@@ -544,22 +543,13 @@ struct Gpt {
             lin::linear_forward(a.h1, W(p.wk), W(p.bk), a.k, R, D, D);
             lin::linear_forward(a.h1, W(p.wv), W(p.bv), a.v, R, D, D);
         }
-        mark("heads apart and together, rope");
-        split_heads(a.q, a.qh, R), split_heads(a.k, a.kh, R), split_heads(a.v, a.vh, R);
-        // the default model has no rope: attention gets the heads as they are
-        const float *qa = g_llama ? a.qr : a.qh, *ka = g_llama ? a.kr : a.kh;
-        if (g_llama) {
-            rp::rope_forward(a.qh, a.qr, rope, (size_t)seqs * H * T, T, HD);
-            rp::rope_forward(a.kh, a.kr, rope, (size_t)seqs * H * T, T, HD);
-        }
-        mark("attention");
-        if (g_naive_attention) {
-            attb::naive::attention_naive(qa, ka, a.vh, S, a.att, seqs * H, T, T, HD, HD, true);
-        } else {
-            small::attention_small(qa, ka, a.vh, nullptr, a.att, seqs * H, T, T, HD, HD, true);
-        }
-        mark("heads apart and together, rope");
-        merge_heads(a.att, a.o, R);
+    }
+
+    // from the attention's output, a.o: the out linear and residual, the norm and the MLP
+    void finish_block(int l, int R) {
+        const BlockW &p = bw[l];
+        BlockA &a = ba[l];
+        const float *x = block_input(l);
         mark("out linear and residual");
         // x_mid = x + o @ Wo + bo: the matmul adds into a copy of x
         CUDA_CHECK(cudaMemcpyAsync(a.x_mid, x, R * D * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -589,6 +579,30 @@ struct Gpt {
             CUDA_CHECK(cudaMemcpyAsync(a.out, a.x_mid, R * D * sizeof(float), cudaMemcpyDeviceToDevice));
             lin::matmul<false, false>(a.s, W(p.w2), a.out, W(p.b2), true, R, D, HID);
         }
+    }
+
+    // the first seqs sequences of the batch, R = seqs * T rows
+    void block_forward(int l, int seqs) {
+        int R = seqs * T;
+        BlockA &a = ba[l];
+        qkv_forward(l, R);
+        mark("heads apart and together, rope");
+        split_heads(a.q, a.qh, R), split_heads(a.k, a.kh, R), split_heads(a.v, a.vh, R);
+        // the default model has no rope: attention gets the heads as they are
+        const float *qa = g_llama ? a.qr : a.qh, *ka = g_llama ? a.kr : a.kh;
+        if (g_llama) {
+            rp::rope_forward(a.qh, a.qr, rope, (size_t)seqs * H * T, T, HD);
+            rp::rope_forward(a.kh, a.kr, rope, (size_t)seqs * H * T, T, HD);
+        }
+        mark("attention");
+        if (g_naive_attention) {
+            attb::naive::attention_naive(qa, ka, a.vh, S, a.att, seqs * H, T, T, HD, HD, true);
+        } else {
+            small::attention_small(qa, ka, a.vh, nullptr, a.att, seqs * H, T, T, HD, HD, true);
+        }
+        mark("heads apart and together, rope");
+        merge_heads(a.att, a.o, R);
+        finish_block(l, R);
     }
 
     // dx[l + 1], the gradient at the block's output, into dx[l] at its input
@@ -876,6 +890,7 @@ int check(const Text &text, const Model &model) {
     printf("each sequence alone against the batch, largest score difference %.1e%s, %s\n", worst_alone,
            alone_bits ? " (the same to the bit)" : "", good ? "ok" : "WRONG");
     ok = ok && good;
+
     printf("\n%s\n", ok ? "all ok" : "SOMETHING IS WRONG");
     return ok ? 0 : 1;
 }
