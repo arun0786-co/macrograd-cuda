@@ -360,6 +360,35 @@ void merge_heads(const float *in, float *out, int rows = N) {
     heads_kernel<false><<<(rows * D + THREADS - 1) / THREADS, THREADS>>>(in, out, rows * D);
 }
 
+// writing with cached keys and values: the newest character's query, one per head, against
+// the cached keys and values of positions lo .. p, which are (H, cap, HD). the arithmetic
+// goes in the same order as a row of attention_small's. one block per head
+__global__ void attend_cached(const float *q, const float *kc, const float *vc, float *out, int lo, int p, int cap) {
+    __shared__ float w[T];
+    int h = blockIdx.x, n = p - lo + 1;
+    const float *qh = q + h * HD, *k = kc + ((size_t)h * cap + lo) * HD, *v = vc + ((size_t)h * cap + lo) * HD;
+    float scale = 1.0f / sqrtf((float)HD);
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        float s = 0.0f;
+        for (int c = 0; c < HD; c++) s += qh[c] * k[j * HD + c];
+        w[j] = s * scale;
+    }
+    __syncthreads();
+    // every thread works out the max and the total itself, then the weights replace the scores
+    float m = -INFINITY, total = 0.0f;
+    for (int j = 0; j < n; j++) m = fmaxf(m, w[j]);
+    for (int j = 0; j < n; j++) total += expf(w[j] - m);
+    float inv = 1.0f / total;
+    __syncthreads();
+    for (int j = threadIdx.x; j < n; j += blockDim.x) w[j] = expf(w[j] - m) * inv;
+    __syncthreads();
+    for (int c = threadIdx.x; c < HD; c += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < n; j++) acc += w[j] * v[j * HD + c];
+        out[h * HD + c] = acc;
+    }
+}
+
 // the lr of step 1, 2, ..., STEPS: the cosine schedule, which moves on after each step
 double lr_at(int step) { return LR * (1.0 + cos(M_PI * (step - 1) / STEPS)) / 2.0; }
 
@@ -527,9 +556,8 @@ struct Gpt {
     static int blocks(size_t n) { return (int)((n + THREADS - 1) / THREADS); }
     const float *block_input(int l) const { return l == 0 ? x0 : ba[l - 1].out; }
 
-    // the first seqs sequences of the batch, R = seqs * T rows
-    void block_forward(int l, int seqs) {
-        int R = seqs * T;
+    // norm and the q, k, v linears of block l, for R rows
+    void qkv_forward(int l, int R) {
         const BlockW &p = bw[l];
         BlockA &a = ba[l];
         const float *x = block_input(l);
@@ -544,22 +572,13 @@ struct Gpt {
             lin::linear_forward(a.h1, W(p.wk), W(p.bk), a.k, R, D, D);
             lin::linear_forward(a.h1, W(p.wv), W(p.bv), a.v, R, D, D);
         }
-        mark("heads apart and together, rope");
-        split_heads(a.q, a.qh, R), split_heads(a.k, a.kh, R), split_heads(a.v, a.vh, R);
-        // the default model has no rope: attention gets the heads as they are
-        const float *qa = g_llama ? a.qr : a.qh, *ka = g_llama ? a.kr : a.kh;
-        if (g_llama) {
-            rp::rope_forward(a.qh, a.qr, rope, (size_t)seqs * H * T, T, HD);
-            rp::rope_forward(a.kh, a.kr, rope, (size_t)seqs * H * T, T, HD);
-        }
-        mark("attention");
-        if (g_naive_attention) {
-            attb::naive::attention_naive(qa, ka, a.vh, S, a.att, seqs * H, T, T, HD, HD, true);
-        } else {
-            small::attention_small(qa, ka, a.vh, nullptr, a.att, seqs * H, T, T, HD, HD, true);
-        }
-        mark("heads apart and together, rope");
-        merge_heads(a.att, a.o, R);
+    }
+
+    // from the attention's output, a.o: the out linear and residual, the norm and the MLP
+    void finish_block(int l, int R) {
+        const BlockW &p = bw[l];
+        BlockA &a = ba[l];
+        const float *x = block_input(l);
         mark("out linear and residual");
         // x_mid = x + o @ Wo + bo: the matmul adds into a copy of x
         CUDA_CHECK(cudaMemcpyAsync(a.x_mid, x, R * D * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -589,6 +608,85 @@ struct Gpt {
             CUDA_CHECK(cudaMemcpyAsync(a.out, a.x_mid, R * D * sizeof(float), cudaMemcpyDeviceToDevice));
             lin::matmul<false, false>(a.s, W(p.w2), a.out, W(p.b2), true, R, D, HID);
         }
+    }
+
+    // the first seqs sequences of the batch, R = seqs * T rows
+    void block_forward(int l, int seqs) {
+        int R = seqs * T;
+        BlockA &a = ba[l];
+        qkv_forward(l, R);
+        mark("heads apart and together, rope");
+        split_heads(a.q, a.qh, R), split_heads(a.k, a.kh, R), split_heads(a.v, a.vh, R);
+        // the default model has no rope: attention gets the heads as they are
+        const float *qa = g_llama ? a.qr : a.qh, *ka = g_llama ? a.kr : a.kh;
+        if (g_llama) {
+            rp::rope_forward(a.qh, a.qr, rope, (size_t)seqs * H * T, T, HD);
+            rp::rope_forward(a.kh, a.kr, rope, (size_t)seqs * H * T, T, HD);
+        }
+        mark("attention");
+        if (g_naive_attention) {
+            attb::naive::attention_naive(qa, ka, a.vh, S, a.att, seqs * H, T, T, HD, HD, true);
+        } else {
+            small::attention_small(qa, ka, a.vh, nullptr, a.att, seqs * H, T, T, HD, HD, true);
+        }
+        mark("heads apart and together, rope");
+        merge_heads(a.att, a.o, R);
+        finish_block(l, R);
+    }
+
+    // ---- writing with cached keys and values, for the LLaMA-style model ----
+    // each block keeps every position's keys (after rope) and values, (H, cap, HD), so a new
+    // character goes through the model alone, as one row, at its own position. rope_long
+    // turns positions 0 .. cap - 1
+    int cap = 0;
+    std::vector<float *> kc, vc;
+    float2 *rope_long = nullptr;
+
+    void make_cache(int capacity) {
+        if (capacity <= cap) {
+            return;
+        }
+        for (float *x : kc) CUDA_CHECK(cudaFree(x));
+        for (float *x : vc) CUDA_CHECK(cudaFree(x));
+        CUDA_CHECK(cudaFree(rope_long));
+        cap = capacity;
+        kc.assign(g_layers, nullptr), vc.assign(g_layers, nullptr);
+        for (int l = 0; l < g_layers; l++) kc[l] = alloc((size_t)H * cap * HD), vc[l] = alloc((size_t)H * cap * HD);
+        std::vector<float2> table = rp::rope_table(cap, HD, 10000.0, 0);
+        CUDA_CHECK(cudaMalloc(&rope_long, table.size() * sizeof(float2)));
+        CUDA_CHECK(cudaMemcpy(rope_long, table.data(), table.size() * sizeof(float2), cudaMemcpyHostToDevice));
+    }
+
+    // after forward(ids, targets, 1) on a prompt of L characters: each block's keys and
+    // values of positions 0 .. L - 1, which are (H, T, HD) there, into the cache
+    void cache_prompt(int L) {
+        for (int l = 0; l < g_layers; l++) {
+            size_t row = HD * sizeof(float);
+            CUDA_CHECK(cudaMemcpy2DAsync(kc[l], cap * row, ba[l].kr, T * row, L * row, H, cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy2DAsync(vc[l], cap * row, ba[l].vh, T * row, L * row, H, cudaMemcpyDeviceToDevice));
+        }
+    }
+
+    // the character *id (on the GPU) at position p, alone, with the cache holding positions
+    // up to p - 1: its scores go to the first row of logits. it attends to positions
+    // p - T + 1 .. p, the same window of T characters as reading the text again would give
+    void forward_one(const int *id, int p) {
+        int lo = std::max(0, p - T + 1);
+        size_t row = HD * sizeof(float);
+        emb::embedding_forward(W("tok"), id, x0, V, D, 1);
+        for (int l = 0; l < g_layers; l++) {
+            BlockA &a = ba[l];
+            qkv_forward(l, 1);
+            // one row of q is the H heads side by side, so each head is a row for rope
+            rp::rope_forward(a.q, a.qr, rope_long + (size_t)p * HD / 2, H, 1, HD);
+            rp::rope_forward(a.k, a.kr, rope_long + (size_t)p * HD / 2, H, 1, HD);
+            CUDA_CHECK(cudaMemcpy2DAsync(kc[l] + (size_t)p * HD, cap * row, a.kr, row, row, H, cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy2DAsync(vc[l] + (size_t)p * HD, cap * row, a.v, row, row, H, cudaMemcpyDeviceToDevice));
+            attend_cached<<<H, 64>>>(a.qr, kc[l], vc[l], a.o, lo, p, cap);
+            finish_block(l, 1);
+        }
+        norm_forward(ba.back().out, m["lnf"].offset, 0, h3, mean3, r3, 1);
+        lin::linear_forward(h3, W("wh"), W("bh"), logits, 1, D, V);
     }
 
     // dx[l + 1], the gradient at the block's output, into dx[l] at its input
@@ -731,6 +829,57 @@ std::vector<std::string> fixture_lines(const char *key) {
     return out;
 }
 
+// what writing text runs, the way train_gpt.py's generate runs it. the LLaMA-style model
+// reads the prompt once (its last T characters, at positions 0 .. L - 1) and then each new
+// character alone at the next position, with cached keys and values. the default model has
+// learned positions for 0 .. T - 1 only, so it reads the last T characters (fewer at first)
+// again for every new one, as one sequence; attention is causal, so what's after them in
+// the sequence doesn't change their scores. room is how many characters feed will get
+struct Writer {
+    Gpt &gpt;
+    std::vector<int> ids;
+    int first;        // ids[first] is at position 0
+    int *d_in, *d_tg;
+    const float *at;  // the scores, on the GPU
+
+    Writer(Gpt &g, const std::vector<int> &prompt, int room) : gpt(g), ids(prompt) {
+        CUDA_CHECK(cudaMalloc(&d_in, T * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_tg, T * sizeof(int)));
+        CUDA_CHECK(cudaMemset(d_tg, 0, T * sizeof(int)));
+        int L = std::min<int>(T, ids.size());
+        first = (int)ids.size() - L;
+        window();
+        if (g_llama) {
+            gpt.make_cache(L + room);
+            gpt.cache_prompt(L);
+        }
+    }
+    ~Writer() {
+        CUDA_CHECK(cudaFree(d_in));
+        CUDA_CHECK(cudaFree(d_tg));
+    }
+    void window() {
+        int L = std::min<int>(T, ids.size());
+        std::vector<int> in(T, 0);
+        for (int t = 0; t < L; t++) in[t] = ids[ids.size() - L + t];
+        CUDA_CHECK(cudaMemcpy(d_in, in.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+        gpt.forward(d_in, d_tg, 1);
+        at = gpt.logits + (size_t)(L - 1) * gpt.V;
+    }
+    void feed(int id) {
+        ids.push_back(id);
+        if (!g_llama) {
+            window();
+            return;
+        }
+        CUDA_CHECK(cudaMemcpy(d_in, &id, sizeof(int), cudaMemcpyHostToDevice));
+        gpt.forward_one(d_in, (int)ids.size() - 1 - first);
+        at = gpt.logits;
+    }
+    // the scores for the character after the ones so far
+    void scores(float *out) const { CUDA_CHECK(cudaMemcpy(out, at, gpt.V * sizeof(float), cudaMemcpyDeviceToHost)); }
+};
+
 int check(const Text &text, const Model &model) {
     bool ok = true;
     // the first batch starts
@@ -856,9 +1005,10 @@ int check(const Text &text, const Model &model) {
            same_bits ? "the same to the bit" : "DIFFERENT");
     ok = ok && same_bits;
 
-    // writing text runs one sequence alone. each sequence of the last batch, run alone, has
-    // to give the scores it got in the batch; matmuls with fewer rows may add up in another
-    // order, so the same to rounding
+    // the default model writes with one sequence alone, and the LLaMA-style one reads its
+    // prompt that way. each sequence of the last batch, run alone, has to give the scores it
+    // got in the batch; matmuls with fewer rows may add up in another order, so the same to
+    // rounding
     int V = text.vocab;
     std::vector<float> all((size_t)N * V), alone((size_t)T * V);
     gpt.forward(d_ids, d_tg);
@@ -875,6 +1025,30 @@ int check(const Text &text, const Model &model) {
     good = worst_alone < 1e-5;
     printf("each sequence alone against the batch, largest score difference %.1e%s, %s\n", worst_alone,
            alone_bits ? " (the same to the bit)" : "", good ? "ok" : "WRONG");
+    ok = ok && good;
+
+    // writing: the val text fed in from its start, and the scores after each character
+    // against macrograd's generate given the same characters (size and mix, as for the
+    // gradients). the LLaMA-style models' cache starts sliding T - 7 characters in
+    std::vector<std::string> writes = fixture_lines("write");
+    int prompt = std::stoi(writes.at(0));
+    Writer writer(gpt, std::vector<int>(text.val.begin(), text.val.begin() + prompt), (int)writes.size());
+    std::vector<float> sc(V);
+    double worst_w = 0.0;
+    for (size_t k = 0; k < writes.size(); k++) {
+        std::istringstream line(writes[k]);
+        int known;
+        double norm, mix;
+        line >> known >> norm >> mix;
+        if (k > 0) writer.feed(text.val[known - 1]);
+        writer.scores(sc.data());
+        double n2 = 0.0, mx = 0.0, scale = 0.0;
+        for (int i = 0; i < V; i++) n2 += (double)sc[i] * sc[i], mx += sc[i] * hash_mix(i), scale += fabs(sc[i]);
+        worst_w = std::max({worst_w, fabs(sqrt(n2) - norm) / norm, fabs(mx - mix) / (0.5 * scale)});
+    }
+    good = worst_w < 1e-4;
+    printf("writing, the scores after %zu characters fed in, relative to macrograd's: largest %.2e, %s\n",
+           writes.size(), worst_w, good ? "ok" : "WRONG");
     ok = ok && good;
     printf("\n%s\n", ok ? "all ok" : "SOMETHING IS WRONG");
     return ok ? 0 : 1;
@@ -915,36 +1089,26 @@ struct Run {
 
 // ---- writing text ----
 
-// train_gpt.py's generate: the model reads the last T characters (fewer at first) and
-// macrograd's sample picks the next one from its scores at the last of them, with
-// temperature, from rng. the window goes in at positions 0 .. L-1 of one sequence, which
-// runs alone; attention is causal, so what's after it doesn't change those scores. the
-// draw is sample's, on the CPU in double: the 65 probabilities laid end to end and the one
-// a uniform u lands in. with rope, macrograd keeps a cache of keys and values instead of
-// reading the window again, which with one layer is the same computation
+// train_gpt.py's generate: Writer gives the scores for the next character, and macrograd's
+// sample picks it with temperature, from rng. the draw is sample's, on the CPU in double:
+// the 65 probabilities laid end to end and the one a uniform u lands in
 std::string generate(Gpt &gpt, const Text &text, PyRandom &rng, const std::string &prompt, int length,
                      double temperature, double *ms) {
     std::vector<int> ids;
     for (char c : prompt) ids.push_back((int)text.chars.find(c));
-    int *d_in, *d_tg;
-    CUDA_CHECK(cudaMalloc(&d_in, T * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_tg, T * sizeof(int)));
-    CUDA_CHECK(cudaMemset(d_tg, 0, T * sizeof(int)));
     int V = text.vocab;
-    std::vector<int> in(T, 0);
     std::vector<float> scores(V);
     std::vector<double> p(V);
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start));
+    Writer writer(gpt, ids, length);
     for (int n = 0; n < length; n++) {
-        int L = std::min<int>(T, ids.size());
-        for (int t = 0; t < L; t++) in[t] = ids[ids.size() - L + t];
-        CUDA_CHECK(cudaMemcpy(d_in, in.data(), T * sizeof(int), cudaMemcpyHostToDevice));
-        gpt.forward(d_in, d_tg, 1);
-        CUDA_CHECK(cudaMemcpy(scores.data(), gpt.logits + (size_t)(L - 1) * V, V * sizeof(float),
-                              cudaMemcpyDeviceToHost));
+        if (n > 0) {
+            writer.feed(ids.back());
+        }
+        writer.scores(scores.data());
         // softmax(z / temperature), then the draw
         double m = -INFINITY, total = 0.0;
         for (int i = 0; i < V; i++) m = std::max(m, scores[i] / temperature);
@@ -967,8 +1131,6 @@ std::string generate(Gpt &gpt, const Text &text, PyRandom &rng, const std::strin
     float elapsed;
     CUDA_CHECK(cudaEventElapsedTime(&elapsed, start, stop));
     *ms = elapsed;
-    CUDA_CHECK(cudaFree(d_in));
-    CUDA_CHECK(cudaFree(d_tg));
     std::string out;
     for (int id : ids) out += text.chars[id];
     return out;

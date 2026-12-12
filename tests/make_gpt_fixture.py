@@ -18,6 +18,9 @@
 #   lr         the lr the schedule gives a few steps of the full 1500-step run
 #   grads      for every tensor after the first backward, sqrt(sum g^2) and sum g * h(i),
 #              h(i) = (i * 2654435761 mod 2^32) / 2^32 - 0.5, a fixed mix of all the values
+#   write      after the steps, train_gpt.py's generate fed the val text from its start
+#              instead of drawn characters: for each of WRITE steps, the characters fed so
+#              far and the scores' sqrt(sum s^2) and sum s * h(i)
 import math
 import os
 import random
@@ -32,11 +35,12 @@ if defaults and layers != 1:
 paths = [a for k, a in enumerate(args) if a not in ("--defaults", "--layers") and (k == 0 or args[k - 1] != "--layers")]
 root = paths[0] if paths else os.path.join(here, "..", "..", "macrograd")
 sys.path.insert(0, root)
-from engine import tensor
+from engine import tensor, no_grad
 from nn import embedding, transformer_block, rms_norm, layer_norm, linear
 from optim import AdamW, CosineAnnealingLR
 
 CONTEXT, DIM, HEADS, BATCH, STEPS, TOTAL_STEPS = 16, 32, 4, 8, 10, 1500
+PROMPT, WRITE = 7, 40
 
 random.seed(0)
 with open(os.path.join(root, "datasets", "tinyshakespeare.txt")) as f:
@@ -74,12 +78,12 @@ named += [("lnf", ln.gamma)] + ([("lnfb", ln.beta)] if defaults else []) + [("wh
 params = [p for _, p in named]
 
 
-def model(inputs):
+def model(inputs, caches=None):
     x = tok(tensor(inputs))
     if defaults:
-        x = x + pos(tensor(list(range(CONTEXT))))
-    for block in blocks:
-        x = block(x, True)
+        x = x + pos(tensor(list(range(len(inputs[0])))))
+    for block, cache in zip(blocks, caches or [None] * len(blocks)):
+        x = block(x, True, cache)
     return head(ln(x))
 
 
@@ -119,6 +123,25 @@ for step in range(1, STEPS + 1):
     schedule.step()
     lines.append(f"step {step} {loss.data[0]:.17g}")
     print(f"step {step}: loss {loss.data[0]:.6f}")
+
+# generate's two ways, with the characters given: the rope models read the prompt once, then
+# one character at a time with each block's keys and values cut to the last CONTEXT - 1
+# positions; the default model reads the last CONTEXT characters each time. the window
+# starts sliding after CONTEXT - PROMPT steps
+feed = val_data[:PROMPT + WRITE - 1]
+with no_grad():
+    if defaults:
+        rows = [model([feed[max(0, n - CONTEXT):n]])[:, -1] for n in range(PROMPT, PROMPT + WRITE)]
+    else:
+        caches = [{} for _ in blocks]
+        rows = [model([feed[:PROMPT]], caches)[:, -1]]
+        for n in range(PROMPT, PROMPT + WRITE - 1):
+            for cache in caches:
+                cache["k"], cache["v"] = cache["k"][:, :, 1 - CONTEXT:], cache["v"][:, :, 1 - CONTEXT:]
+            rows.append(model([feed[n:n + 1]], caches)[:, -1])
+for n, row in enumerate(rows):
+    s = row.data
+    lines.append(f"write {PROMPT + n} {math.sqrt(sum(v * v for v in s)):.17g} {sum(v * h(i) for i, v in enumerate(s)):.17g}")
 
 name = "gpt_defaults_macrograd.txt" if defaults else "gpt_macrograd.txt" if layers == 1 else f"gpt_{layers}layers_macrograd.txt"
 with open(os.path.join(here, name), "w") as f:
