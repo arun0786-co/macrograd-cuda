@@ -839,6 +839,40 @@ Writing text used to put the window in the first row of a whole training batch a
 
 All 9 deliberate bugs I put into copies of `train_gpt.cu` fail the check: the step between the `q`, `k`, `v` outputs or between gate's and up's taken from the rows that run, the heads merged for `seqs` rows instead of `seqs * T`, attention run for `seqs` heads instead of `seqs * H`, rope on one head's worth of rows, the swiglu gate over `D` columns instead of `F`, and the norm, the residual copy or the head linear done for `T` rows only. The first two are caught only by the new comparison: with the whole batch, the rows that run fill the buffers, so the two steps are the same.
 
+### Char GPT: writing with cached keys and values
+
+Writing with one sequence still ran a whole window of `T` rows for every character. For the rope models, macrograd's `generate` reads the prompt once, then runs only the newest character, with each block's keys and values kept from before and cut to the last `T - 1` positions. The LLaMA-style model here now does the same. Each block keeps every position's keys (after rope) and values. A new character goes through the model as one row at its own position, rope turns its query and key from a longer table, and `attend_cached`, one block per head, scores the query against the cached keys of the last `T` positions, its own included, in the same order of arithmetic as a row of `attention_small`. The default model has learned positions for 0 to 15 only, so it reads the window again for each character, as macrograd's does.
+
+With one layer the cache gives the same scores as reading the window again, since with rope a score depends only on how far apart two positions are. With more layers it doesn't: a later layer's cached key for a character was made when that character's window reached further back. macrograd's `generate` says the same. So the 2-layer and big models now write different text, the text macrograd's `generate` would write for them.
+
+- `tests/make_gpt_fixture.py` now also feeds macrograd's model, after the 10 check steps, the start of the val text the way `generate` reads it: a prompt of 7 characters, then one at a time. It saves the size and mix of the scores after each of the 40 steps; the window starts sliding after 9. `./build/train_gpt --check` feeds the same characters through its own writing path. The largest relative difference is 7.7e-7 for the LLaMA-style model, 2.0e-6 for the default one and 7.2e-7 for 2 layers, and the same with `--naive-attention` and `--separate-linears`. The other checks pass as before.
+- Full runs print the same 15 lines as before. The LLaMA-style and default models write the same 300 characters as before, which are macrograd's. The 2-layer model's text stays the same for 16 characters and the big model's for 76, until a while after the window starts sliding (after 9 and 57), and then goes its own way.
+
+| Writing 300 characters | Window | Cache |
+|---|---|---|
+| LLaMA-style | 28.7 ms | 22.0 ms |
+| defaults (no cache) | 27.7 to 28.0 | 28.0 |
+| 2 layers | 47.6 to 47.7 | 35.8 to 35.9 |
+| 4 layers, dim 128, T 64, batch 32 | 250 | 84 |
+
+(two runs of each small model and one of the big one, master against this branch.) The big model writes 3 times faster, 0.28 ms per character against 0.83. The small ones gain less: there a character's time is mostly launches and the wait for its scores, and a cached step has about as many launches as reading the window. The big model's text now:
+
+```text
+ROMEO:
+And better before the fears Buckinghamen to
+have fill think this the quick all the hame,
+That your of that some them; the son?
+
+KING EDWARD IV:
+AgaL, when such will a gate thee,
+Say unto there death, thou still be wonds!
+
+ESCALUS:
+Do what I knows the need here a very mease threoful at be any do a wo
+```
+
+All 11 deliberate bugs I put into copies of `train_gpt.cu` fail the check: the window one position narrower or wider, the key turned by its place in the window instead of its position, the query turned as if at position 0, the values cached from the keys, the prompt's last position left out of the cache, the query not seeing its own key, no `1 / sqrt(d)` scale, every position one too far along, the cached keys' rows a window apart instead of the cache's length, and the LLaMA-style model reading the window again. The last one passes the 1-layer check, where the two are the same computation, and fails the 2-layer one.
+
 ## References
 
 - [How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance](https://siboehm.com/articles/22/CUDA-MMM), Simon Boehm
