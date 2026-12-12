@@ -1027,6 +1027,29 @@ int check(const Text &text, const Model &model) {
            alone_bits ? " (the same to the bit)" : "", good ? "ok" : "WRONG");
     ok = ok && good;
 
+    // writing: the val text fed in from its start, and the scores after each character
+    // against macrograd's generate given the same characters (size and mix, as for the
+    // gradients). the LLaMA-style models' cache starts sliding T - 7 characters in
+    std::vector<std::string> writes = fixture_lines("write");
+    int prompt = std::stoi(writes.at(0));
+    Writer writer(gpt, std::vector<int>(text.val.begin(), text.val.begin() + prompt), (int)writes.size());
+    std::vector<float> sc(V);
+    double worst_w = 0.0;
+    for (size_t k = 0; k < writes.size(); k++) {
+        std::istringstream line(writes[k]);
+        int known;
+        double norm, mix;
+        line >> known >> norm >> mix;
+        if (k > 0) writer.feed(text.val[known - 1]);
+        writer.scores(sc.data());
+        double n2 = 0.0, mx = 0.0, scale = 0.0;
+        for (int i = 0; i < V; i++) n2 += (double)sc[i] * sc[i], mx += sc[i] * hash_mix(i), scale += fabs(sc[i]);
+        worst_w = std::max({worst_w, fabs(sqrt(n2) - norm) / norm, fabs(mx - mix) / (0.5 * scale)});
+    }
+    good = worst_w < 1e-4;
+    printf("writing, the scores after %zu characters fed in, relative to macrograd's: largest %.2e, %s\n",
+           writes.size(), worst_w, good ? "ok" : "WRONG");
+    ok = ok && good;
     printf("\n%s\n", ok ? "all ok" : "SOMETHING IS WRONG");
     return ok ? 0 : 1;
 }
