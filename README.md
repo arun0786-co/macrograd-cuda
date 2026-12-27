@@ -26,6 +26,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] max_pool2d and avg_pool2d
 - [x] batch norm and group norm
 - [x] mse, l1, huber, bce, kl_div, nll with label smoothing, log_softmax, cosine_similarity, accuracy
+- [x] nesterov, Adagrad, RMSprop, Lion and EMA
 
 ### 2. Train an MLP on MNIST
 
@@ -420,6 +421,22 @@ I put 15 deliberate bugs into copies of the file and all of them fail the test.
 accuracy matches exactly. It isn't timed.
 
 I put 16 deliberate bugs into copies of the file and all of them fail the test.
+
+### The other optimizers
+
+`kernels/optim_more.cu` has SGD with nesterov momentum, Adagrad, RMSprop, Lion and the EMA of the weights. Each is one formula per weight with one extra float of state, run by the same kernel. Checked against macrograd's numbers on small inputs (`tests/optim_more_macrograd.txt`) and against a CPU version in double on big ones. The macrograd check is five steps on the same gradients. Times for 4,194,307 weights:
+
+| Update | Time | Bandwidth | Difference from macrograd |
+|---|---|---|---|
+| nesterov | 0.240 ms | 350.1 GB/s | 5.1e-8 |
+| Adagrad | 0.240 ms | 349.2 GB/s | 5.4e-8 |
+| RMSprop | 0.240 ms | 349.5 GB/s | 1.1e-7 |
+| Lion | 0.240 ms | 350.1 GB/s | 6.5e-8 |
+| EMA | 0.143 ms | 351.9 GB/s | 7.7e-8 |
+
+All of them run at the speed of a plain copy.
+
+I put 10 deliberate bugs into copies of the file and 9 fail the test. The one that passes works out Lion's `1 - beta2` in float: with beta2 = 0.99 that moves the momentum by about 1e-8, far below the test's tolerance.
 
 ### Attention, naive
 
