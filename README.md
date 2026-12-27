@@ -25,6 +25,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] gather, scatter_add, one_hot, sort, argsort, topk
 - [x] max_pool2d and avg_pool2d
 - [x] batch norm and group norm
+- [x] mse, l1, huber, bce, kl_div, nll with label smoothing, log_softmax, cosine_similarity, accuracy
 
 ### 2. Train an MLP on MNIST
 
@@ -399,6 +400,26 @@ I put 8 deliberate bugs into copies of the file and all of them fail the test.
 Both have 16,777,216 values. Batch norm's forward reads `x` three times, once each for the mean, the variance and the output.
 
 I put 15 deliberate bugs into copies of the file and all of them fail the test.
+
+### The other losses
+
+`kernels/losses.cu` has mse, l1, huber, binary cross entropy with logits, kl_div, nll with label smoothing, log_softmax, cosine_similarity and accuracy. Each loss is added up in double, in blocks of a fixed size, so it's the same every run. Checked against macrograd's numbers on small inputs (`tests/losses_macrograd.txt`) and against a CPU version in double on big ones. Times for 3M values (3000 rows of 1000 for the ones over rows), without the wait for the total to reach the CPU:
+
+| Loss | Forward | Backward | Difference from macrograd | Max error vs CPU |
+|---|---|---|---|---|
+| mse | 0.073 ms | 0.136 ms | 1.0e-8 | 6.4e-8 |
+| l1 | 0.073 ms | 0.137 ms | 1.8e-9 | 1.8e-8 |
+| huber | 0.072 ms | 0.136 ms | 4.5e-9 | 3.1e-8 |
+| bce with logits | 0.097 ms | 0.139 ms | 8.9e-10 | 3.5e-8 |
+| kl_div | 0.126 ms | 0.103 ms | 2.0e-8 | 3.6e-8 |
+| log_softmax | 0.122 ms | 0.166 ms | 1.6e-7 | 2.6e-7 |
+| nll | 0.116 ms | 0.075 ms | 1.1e-8 | 3.0e-8 |
+| nll, smoothing 0.1 | 0.185 ms | 0.074 ms | 1.1e-8 | 3.3e-8 |
+| cosine_similarity | 0.382 ms | 0.220 ms | 5.9e-8 | 1.5e-7 |
+
+accuracy matches exactly. It isn't timed.
+
+I put 16 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
