@@ -28,6 +28,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] mse, l1, huber, bce, kl_div, nll with label smoothing, log_softmax, cosine_similarity, accuracy
 - [x] nesterov, Adagrad, RMSprop, Lion and EMA
 - [x] rnn, lstm and gru cells
+- [x] einsum
 
 ### 2. Train an MLP on MNIST
 
@@ -43,6 +44,32 @@ Forward and backward written by hand for each layer, no autograd.
 - [x] GFLOPS for each matmul version vs cuBLAS at a few sizes
 - [ ] Nsight Compute numbers that explain each speedup (memory throughput, occupancy). The cluster GPU doesn't allow the performance counters, so for now there are the compiler's and the occupancy calculator's numbers instead
 - [x] MNIST time per epoch and test accuracy
+
+## Which kernel has which macrograd op
+
+The two repos are kept at the same set of ops. This is where each part of macrograd is here:
+
+| macrograd | here |
+|---|---|
+| `+ - * /`, `maximum`, `minimum`, `where`, broadcasting | `binary.cu` |
+| `**`, `exp`, `log`, `sin`, `cos`, `abs`, `clamp`, `leaky_relu`, `elu`, `softplus` | `unary.cu` |
+| `relu`, `tanh`, `sigmoid`, `gelu`, `silu` | `elementwise.cu` |
+| `@` | `matmul_*.cu`, `linear.cu` |
+| `einsum` | `einsum.cu` |
+| `sum`, `mean`, `var`, `std`, `norm`, `logsumexp`, `max`, `min`, `argmax`, `argmin` | `reduce_axis.cu`, `reduction.cu` for a full sum |
+| `prod`, `cumprod`, `cumsum` | `cumprod.cu`, `cumsum.cu` (last axis) |
+| `transpose`, `permute`, `flip`, slices, `split`, `chunk`, `concat`, `stack`, `pad`, `roll`, `expand`, `repeat`, `tril`, `triu` | `copy.cu`, `transpose.cu` for 2-d |
+| `gather`, `scatter_add`, `one_hot`, `sort`, `argsort`, `topk` | `indexing.cu` |
+| `softmax`, `log_softmax` | `softmax.cu`, `losses.cu` |
+| losses, `cosine_similarity`, `accuracy` | `cross_entropy.cu`, `losses.cu` |
+| `layer_norm`, `rms_norm`, `batch_norm`, `group_norm` | `layer_norm.cu`, `rms_norm.cu`, `batch_group_norm.cu` |
+| `conv2d`, `max_pool2d`, `avg_pool2d` | `conv2d.cu`, `pool2d.cu` |
+| `linear`, `dropout`, `embedding`, `swiglu` | `linear.cu`, `dropout.cu`, `embedding.cu`, `swiglu.cu` |
+| attention, `rotary_embedding` | `attention*.cu`, `rope.cu` |
+| `rnn_cell`, `lstm_cell`, `gru_cell` | `recurrent.cu` |
+| `SGD`, `Adam`, `AdamW`, `Adagrad`, `RMSprop`, `Lion`, `EMA`, `clip_grad_norm` | `optim.cu`, `optim_more.cu`, `clip_grad_norm.cu` |
+
+`reshape`, `squeeze`, `unsqueeze` and `flatten` don't touch the values, and the lr schedules, weight init and `gradcheck` run on the CPU, so they have no kernel. Not here yet: grouped-query attention (`num_kv_heads`) and `sample`'s `top_k` and `top_p`.
 
 ## Layout
 
@@ -450,6 +477,14 @@ I put 10 deliberate bugs into copies of the file and 9 fail the test. The one th
 | gru | 0.393 ms | 0.996 ms |
 
 I put 12 deliberate bugs into copies of the file and all of them fail the test.
+
+### Einsum
+
+`kernels/einsum.cu` runs any equation macrograd's `einsum` takes, up to 3 tensors and 8 letters. Each tensor gets a stride per letter: 0 for a letter it doesn't have, and both strides added for one it has twice, which is the diagonal. Forward is one thread per output value that loops over the summed letters. Backward is one thread per combination of all letters, adding with `atomicAdd`. Checked against macrograd's numbers on small inputs (`tests/einsum_macrograd.txt`) and against a CPU version in double on big ones. Ten equations, among them a batched matmul, a trace, a diagonal and three tensors at once; on the big shapes whole numbers match to the bit, and the largest difference from macrograd is 3.8e-7.
+
+`ij,jk->ik` with 1024 for each letter takes 95.0 ms forward, 22.6 GFLOPS, and 1268.5 ms backward. That is the price of running any equation: for a matmul use the kernels in `linear.cu`.
+
+I put 7 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
