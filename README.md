@@ -19,6 +19,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] matmul: register blocking
 - [x] the rest of the one-input ops: exp, log, sin, cos, abs, pow, leaky_relu, elu, softplus, clamp
 - [x] two-input ops with broadcasting: add, sub, mul, div, maximum, minimum, where
+- [x] reductions over an axis: sum, mean, var, std, norm, logsumexp, max, min, argmax, argmin
 
 ### 2. Train an MLP on MNIST
 
@@ -299,6 +300,29 @@ Times in ms for (4096, 4096) with an equal shape, and with a row of 4096 repeate
 | minimum | 0.576 | 1.382 | 1.155 | 1.257 |
 
 The repeated row makes forward 2 to 2.5 times slower although it reads less, probably because turning a position into an index per dim takes 64-bit divisions.
+
+I put 11 deliberate bugs into copies of the file and all of them fail the test.
+
+### Reductions over an axis
+
+`kernels/reduce_axis.cu` has sum, mean, var, std, norm, logsumexp, max and min (with argmax and argmin) over any axis. Every op is a small state that a value can be added to and that two halves can be merged from, so each needs one pass, var and logsumexp included. Two kernels: rows gives each output a block that splits the axis between its threads, columns gives each output one thread. Checked against macrograd's numbers on small inputs (`tests/reduce_axis_macrograd.txt`) and against a CPU version in double on big ones. 
+
+Times in ms for (4096, 4096):
+
+| Op | Last axis, rows | Last axis, columns | First axis, rows | First axis, columns | Backward |
+|---|---|---|---|---|---|
+| sum | 0.187 | 0.811 | 0.617 | 0.399 | 0.417 |
+| mean | 0.186 | 0.790 | 0.570 | 0.537 | 0.407 |
+| var | 0.206 | 0.912 | 0.543 | 1.102 | 0.585 |
+| std | 0.206 | 0.916 | 0.544 | 1.102 | 0.607 |
+| norm | 0.186 | 0.665 | 0.562 | 0.304 | 0.606 |
+| logsumexp | 0.239 | 1.146 | 0.547 | 1.301 | 0.593 |
+| max | 0.205 | 0.930 | 0.540 | 1.018 | 0.408 |
+| min | 0.205 | 0.928 | 0.541 | 1.019 | 0.408 |
+
+- Over the last axis a block per output is 3.6 to 4.8 times faster.
+- Over the first axis one thread per output wins for sum, mean and norm, and loses for the others. `reduce()` picks by the shape only, so var, std, logsumexp, max and min over a first axis run at about half the speed they could.
+- The largest error on big inputs is 1.1e-5, var over 100,003 values with a single thread. For values around 10000 with a spread of 1, var is within 4.8e-4 of the CPU's.
 
 I put 11 deliberate bugs into copies of the file and all of them fail the test.
 
