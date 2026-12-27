@@ -21,6 +21,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] two-input ops with broadcasting: add, sub, mul, div, maximum, minimum, where
 - [x] reductions over an axis: sum, mean, var, std, norm, logsumexp, max, min, argmax, argmin
 - [x] cumprod and prod, with zeros in the input
+- [x] ops that move values: permute, flip, slice, concat, stack, pad, roll, expand, repeat, tril, triu
 
 ### 2. Train an MLP on MNIST
 
@@ -339,6 +340,23 @@ I put 11 deliberate bugs into copies of the file and all of them fail the test.
 Over the last axis each thread reads its own row, so a warp's 32 reads are far apart, and backward is 1.9 to 2.8 times slower than over the first. `cumsum.cu` splits a row between threads and takes 0.419 ms for the same shape; cumprod doesn't do that yet.
 
 I put 8 deliberate bugs into copies of the file and all of them fail the test.
+
+### Ops that move values
+
+`kernels/copy.cu` has permute, transpose, flip, slices (split and chunk), concat, stack, pad, roll, expand, repeat, tril and triu. All but the triangles are one kernel that copies a box of values with a start and a stride per dim on each side. A flip is a negative stride, an expand a stride of 0, a roll two copies. Backward is the same kernel with the sides swapped, adding. Checked against macrograd's numbers on small inputs (`tests/copy_macrograd.txt`) and against a CPU version in double on big ones. On the big shapes values and grads match to the bit.
+
+| (256, 256, 256) | Forward | Backward |
+|---|---|---|
+| flip the last dim | 1.297 ms, 103.5 GB/s | 1.307 ms |
+| roll the last dim | 1.280 ms, 104.8 GB/s | 1.383 ms |
+| permute (2, 0, 1) | 5.901 ms, 22.7 GB/s | 17.123 ms |
+| permute (0, 2, 1) | 1.481 ms, 90.6 GB/s | 4.069 ms |
+| expand (1, 1, 256) | 1.009 ms, 133.0 GB/s | 4.613 ms |
+| `cudaMemcpy` | 0.378 ms, 355.1 GB/s | |
+
+One kernel for everything costs speed: even a flip runs at 29% of a plain copy, and permute (2, 0, 1), where neighbouring threads read 65536 values apart, at 6%. For a 2-d transpose `kernels/transpose.cu` goes through shared memory and reaches 97%.
+
+I put 13 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
