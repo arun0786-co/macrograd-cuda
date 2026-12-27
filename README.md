@@ -27,6 +27,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] batch norm and group norm
 - [x] mse, l1, huber, bce, kl_div, nll with label smoothing, log_softmax, cosine_similarity, accuracy
 - [x] nesterov, Adagrad, RMSprop, Lion and EMA
+- [x] rnn, lstm and gru cells
 
 ### 2. Train an MLP on MNIST
 
@@ -437,6 +438,18 @@ I put 16 deliberate bugs into copies of the file and all of them fail the test.
 All of them run at the speed of a plain copy.
 
 I put 10 deliberate bugs into copies of the file and 9 fail the test. The one that passes works out Lion's `1 - beta2` in float: with beta2 = 0.99 that moves the momentum by about 1e-8, far below the test's tolerance.
+
+### Recurrent cells
+
+`kernels/recurrent.cu` has one step of the rnn, lstm and gru cells, forward and backward. The weights' part is matmuls from `kernels/linear.cu`; the gates are one thread per value of the state. For a sequence, backward runs once per step from the last to the first and the weights' grads add up. Checked against macrograd on one step and on a sequence of 3 (`tests/recurrent_macrograd.txt`), and on N 70, I 67, H 90 against finite differences of a CPU version in double. The largest difference is 3.9e-7 from macrograd and 5.1e-7 from the finite differences.
+
+| N 256, I 256, H 512 | Forward | Backward |
+|---|---|---|
+| rnn | 0.220 ms | 0.424 ms |
+| lstm | 0.618 ms | 1.370 ms |
+| gru | 0.393 ms | 0.996 ms |
+
+I put 12 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
