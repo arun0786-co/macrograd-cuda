@@ -17,6 +17,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] matmul: naive
 - [x] matmul: tiled with shared memory
 - [x] matmul: register blocking
+- [x] the rest of the one-input ops: exp, log, sin, cos, abs, pow, leaky_relu, elu, softplus, clamp
 
 ### 2. Train an MLP on MNIST
 
@@ -258,6 +259,28 @@ GB/s counts 8 bytes a value for the forward and 12 for the backward, which also 
 - With many rows, a block per row runs at 270 to 320 GB/s and the tiles version only adds work.
 
 I put 13 deliberate bugs into copies of the file and 12 fail the test. The one that passes removes the `__syncthreads` before the block scan writes its per-warp totals, so a warp can overwrite a total another warp is still reading from the previous call. That is a race, and it didn't show up on this GPU.
+
+### The rest of the one-input ops
+
+`kernels/unary.cu` has exp, log, sin, cos, abs, pow, leaky_relu, elu, softplus and clamp, one thread per value. Settings like pow's exponent or clamp's bounds are in a small struct passed to the kernel. Checked against macrograd's numbers on small inputs (`tests/unary_macrograd.txt`) and against a CPU version in double on big ones. n = 16,777,223.
+
+| Op | Forward | Backward | Max error (forward / backward) |
+|---|---|---|---|
+| exp | 0.392 ms | 0.751 ms | 1.5e-7 / 1.9e-7 |
+| log | 0.394 ms | 0.763 ms | 5.1e-8 / 1.1e-7 |
+| sin | 0.395 ms | 0.765 ms | 5.0e-8 / 7.4e-8 |
+| cos | 0.398 ms | 0.766 ms | 5.1e-8 / 7.6e-8 |
+| abs | 0.394 ms | 0.756 ms | 0 / 3.0e-8 |
+| pow (3) | 0.405 ms | 0.770 ms | 7.2e-8 / 1.7e-7 |
+| pow (-0.5) | 0.404 ms | 0.769 ms | 5.3e-8 / 1.1e-7 |
+| leaky_relu | 0.394 ms | 0.757 ms | 3.6e-8 / 3.0e-8 |
+| elu | 0.400 ms | 0.760 ms | 3.3e-8 / 7.6e-8 |
+| softplus | 0.400 ms | 0.767 ms | 6.1e-8 / 8.7e-8 |
+| clamp | 0.396 ms | 0.756 ms | 0 / 3.0e-8 |
+
+The slowest forward (pow) takes 3% longer than the fastest (exp), so these are limited by memory too. The largest difference from macrograd is 4.0e-7, for sin.
+
+I put 10 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
