@@ -24,6 +24,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] ops that move values: permute, flip, slice, concat, stack, pad, roll, expand, repeat, tril, triu
 - [x] gather, scatter_add, one_hot, sort, argsort, topk
 - [x] max_pool2d and avg_pool2d
+- [x] batch norm and group norm
 
 ### 2. Train an MLP on MNIST
 
@@ -385,6 +386,19 @@ I put 9 deliberate bugs into copies of the file and all of them fail the test.
 | 3 x 3, stride 1 | 1.546 ms | 1.461 ms | 0.853 ms | 1.867 ms |
 
 I put 8 deliberate bugs into copies of the file and all of them fail the test.
+
+### Batch norm and group norm
+
+`kernels/batch_group_norm.cu` has batch norm on (N, C), with the running mean and variance and eval mode, and group norm on (N, C, L). Batch norm has a thread per column, group norm a block per group. Both take the distance from the first value before averaging, so a big common offset doesn't eat the digits. Checked against macrograd's numbers on small inputs (`tests/batch_group_norm_macrograd.txt`) and against a CPU version in double on big ones. The largest difference is 5.8e-7 from macrograd and 7.5e-6 from the CPU version, on values between 99 and 101.
+
+| | Forward | Backward |
+|---|---|---|
+| batch norm (4096, 4096) | 2.844 ms | 2.208 ms |
+| group norm (64, 64, 64, 64), 8 groups | 1.090 ms | 1.904 ms |
+
+Both have 16,777,216 values. Batch norm's forward reads `x` three times, once each for the mean, the variance and the output.
+
+I put 15 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
