@@ -18,6 +18,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] matmul: tiled with shared memory
 - [x] matmul: register blocking
 - [x] the rest of the one-input ops: exp, log, sin, cos, abs, pow, leaky_relu, elu, softplus, clamp
+- [x] two-input ops with broadcasting: add, sub, mul, div, maximum, minimum, where
 
 ### 2. Train an MLP on MNIST
 
@@ -281,6 +282,25 @@ I put 13 deliberate bugs into copies of the file and 12 fail the test. The one t
 The slowest forward (pow) takes 3% longer than the fastest (exp), so these are limited by memory too. The largest difference from macrograd is 4.0e-7, for sin.
 
 I put 10 deliberate bugs into copies of the file and all of them fail the test.
+
+### Two-input ops with broadcasting
+
+`kernels/binary.cu` has add, sub, mul, div, maximum, minimum and where. The inputs can have different shapes: each gets a stride per dim, 0 where it is repeated, so nothing is copied. In backward a repeated value collects grads from many threads, with `atomicAdd`. Checked against macrograd's numbers on small inputs (`tests/binary_macrograd.txt`) and against a CPU version in double on big ones. The big inputs are chosen so that every sum is exact in float, up to 210,003 grads into one value, and all results match the CPU to the bit.
+
+Times in ms for (4096, 4096) with an equal shape, and with a row of 4096 repeated:
+
+| Op | Forward | Backward | Forward, row | Backward, row |
+|---|---|---|---|---|
+| add | 0.568 | 0.973 | 1.398 | 1.411 |
+| sub | 0.572 | 0.981 | 1.260 | 1.266 |
+| mul | 0.572 | 1.374 | 1.146 | 1.213 |
+| div | 0.575 | 1.375 | 1.177 | 1.437 |
+| maximum | 0.575 | 1.383 | 1.160 | 1.237 |
+| minimum | 0.576 | 1.382 | 1.155 | 1.257 |
+
+The repeated row makes forward 2 to 2.5 times slower although it reads less, probably because turning a position into an index per dim takes 64-bit divisions.
+
+I put 11 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
