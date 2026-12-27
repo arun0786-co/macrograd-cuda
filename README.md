@@ -23,6 +23,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] cumprod and prod, with zeros in the input
 - [x] ops that move values: permute, flip, slice, concat, stack, pad, roll, expand, repeat, tril, triu
 - [x] gather, scatter_add, one_hot, sort, argsort, topk
+- [x] max_pool2d and avg_pool2d
 
 ### 2. Train an MLP on MNIST
 
@@ -373,6 +374,17 @@ I put 13 deliberate bugs into copies of the file and all of them fail the test.
 A line of 1048576 takes 210 steps over the whole array, and cub's radix sort is 17 times faster there. topk sorts everything and keeps the first k, so a small k costs as much as a full sort.
 
 I put 9 deliberate bugs into copies of the file and all of them fail the test.
+
+### Pooling
+
+`kernels/pool2d.cu` has max_pool2d and avg_pool2d with any window and stride. max's forward saves where each maximum was and backward adds the grads there with `atomicAdd`, since windows can overlap. avg's backward has one thread per input value that adds up the windows it is in, so it needs no atomics. Checked against macrograd's numbers on small inputs (`tests/pool2d_macrograd.txt`) and against a CPU version in double on big ones. Windows side by side, overlapping and with gaps, with ties. The largest error is 7.3e-7.
+
+| (64, 64, 64, 64) | max forward | max backward | avg forward | avg backward |
+|---|---|---|---|---|
+| 2 x 2, stride 2 | 0.394 ms | 0.494 ms | 0.257 ms | 1.276 ms |
+| 3 x 3, stride 1 | 1.546 ms | 1.461 ms | 0.853 ms | 1.867 ms |
+
+I put 8 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
