@@ -22,6 +22,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] reductions over an axis: sum, mean, var, std, norm, logsumexp, max, min, argmax, argmin
 - [x] cumprod and prod, with zeros in the input
 - [x] ops that move values: permute, flip, slice, concat, stack, pad, roll, expand, repeat, tril, triu
+- [x] gather, scatter_add, one_hot, sort, argsort, topk
 
 ### 2. Train an MLP on MNIST
 
@@ -357,6 +358,21 @@ I put 8 deliberate bugs into copies of the file and all of them fail the test.
 One kernel for everything costs speed: even a flip runs at 29% of a plain copy, and permute (2, 0, 1), where neighbouring threads read 65536 values apart, at 6%. For a 2-d transpose `kernels/transpose.cu` goes through shared memory and reaches 97%.
 
 I put 13 deliberate bugs into copies of the file and all of them fail the test.
+
+### Gather, scatter and sort
+
+`kernels/indexing.cu` has gather, scatter_add, one_hot, sort, argsort and topk over any axis. gather and scatter_add are each other's backward, and backward of sort and topk is a scatter_add at the indices. sort is a bitonic network on (value, index) pairs that runs one step for all lines at once; ties go by index, so equal values keep their order. Checked against macrograd's numbers on small inputs (`tests/indexing_macrograd.txt`) and against a CPU version in double on big ones. The big inputs are whole numbers with many ties, sorted against `std::stable_sort`, and everything matches to the bit.
+
+| Lines x length | Bitonic sort | `cub::DeviceRadixSort` |
+|---|---|---|
+| 16384 x 64 | 1.080 ms | |
+| 1024 x 1024 | 2.656 ms | |
+| 1024 x 1024, first axis | 2.649 ms | |
+| 1 x 1048576 | 9.387 ms | 0.541 ms |
+
+A line of 1048576 takes 210 steps over the whole array, and cub's radix sort is 17 times faster there. topk sorts everything and keeps the first k, so a small k costs as much as a full sort.
+
+I put 9 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
