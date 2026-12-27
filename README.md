@@ -20,6 +20,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] the rest of the one-input ops: exp, log, sin, cos, abs, pow, leaky_relu, elu, softplus, clamp
 - [x] two-input ops with broadcasting: add, sub, mul, div, maximum, minimum, where
 - [x] reductions over an axis: sum, mean, var, std, norm, logsumexp, max, min, argmax, argmin
+- [x] cumprod and prod, with zeros in the input
 
 ### 2. Train an MLP on MNIST
 
@@ -325,6 +326,19 @@ Times in ms for (4096, 4096):
 - The largest error on big inputs is 1.1e-5, var over 100,003 values with a single thread. For values around 10000 with a spread of 1, var is within 4.8e-4 of the CPU's.
 
 I put 11 deliberate bugs into copies of the file and all of them fail the test.
+
+### Running products (cumprod and prod)
+
+`kernels/cumprod.cu` has cumprod over an axis, and prod, whose backward needs the running products too. One thread walks each line. Backward is one walk from the far end and never divides, so zeros in the input get the right grad. Checked against macrograd's numbers on small inputs (`tests/cumprod_macrograd.txt`) and against a CPU version in double on big ones. The CPU version multiplies the other values together for every single slope. The largest difference is 9.0e-8 from macrograd and 5.0e-6 from the CPU version.
+
+| (4096, 4096) | cumprod | cumprod backward | prod | prod backward |
+|---|---|---|---|---|
+| first axis | 1.367 ms | 1.739 ms | 1.371 ms | 1.934 ms |
+| last axis | 1.940 ms | 4.953 ms | 2.142 ms | 3.684 ms |
+
+Over the last axis each thread reads its own row, so a warp's 32 reads are far apart, and backward is 1.9 to 2.8 times slower than over the first. `cumsum.cu` splits a row between threads and takes 0.419 ms for the same shape; cumprod doesn't do that yet.
+
+I put 8 deliberate bugs into copies of the file and all of them fail the test.
 
 ### Attention, naive
 
