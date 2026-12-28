@@ -30,6 +30,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] rnn, lstm and gru cells
 - [x] einsum
 - [x] grouped-query attention
+- [x] sampling with temperature, top-k and top-p
 
 ### 2. Train an MLP on MNIST
 
@@ -68,10 +69,11 @@ The two repos are kept at the same set of ops. This is where each part of macrog
 | `linear`, `dropout`, `embedding`, `swiglu` | `linear.cu`, `dropout.cu`, `embedding.cu`, `swiglu.cu` |
 | attention, `rotary_embedding` | `attention*.cu`, `rope.cu` |
 | `num_kv_heads` (grouped-query attention) | `attention_small.cu`, `--kv-heads` in `gpt/train_gpt.cu` |
+| `sample` with `temperature`, `top_k`, `top_p` | `sample.cu` |
 | `rnn_cell`, `lstm_cell`, `gru_cell` | `recurrent.cu` |
 | `SGD`, `Adam`, `AdamW`, `Adagrad`, `RMSprop`, `Lion`, `EMA`, `clip_grad_norm` | `optim.cu`, `optim_more.cu`, `clip_grad_norm.cu` |
 
-`reshape`, `squeeze`, `unsqueeze` and `flatten` don't touch the values, and the lr schedules, weight init and `gradcheck` run on the CPU, so they have no kernel. Not here yet: `sample`'s `top_k` and `top_p`.
+`reshape`, `squeeze`, `unsqueeze` and `flatten` don't touch the values, and the lr schedules, weight init and `gradcheck` run on the CPU, so they have no kernel.
 
 ## Layout
 
@@ -941,6 +943,25 @@ Fewer key heads mean fewer blocks in the backward, and with less than a few per 
 (one run each.) Part of that is the linears: q's is now wider than k's and v's, so it has its own launches and only those two share. What gets smaller is the cache for writing, by the number of query heads per key head. At 16 cached positions that saves no time: 300 characters take 23.9 ms with 2 key heads and 22.4 with 4.
 
 Only `attention_small` takes `group`. For shapes that don't fit in its shared memory, `copy.cu`'s expand can write each key head out once per query head for the other attention kernels, which is what macrograd does.
+
+### Sampling with top-k and top-p
+
+`kernels/sample.cu` is macrograd's `sample`: one id per row of scores, drawn from `softmax(x / temperature)`, with `top_k` and `top_p`. macrograd sorts each row to find what to keep. Here every id gets a 64-bit key, its score in the high half and the flipped id in the low half, so what's kept is always "every key >= t". The kernel finds `t` one bit at a time from the top, counting the keys (`top_k`) or adding up their probabilities (`top_p`) in each of 64 passes over the row. It's one launch with one block per row, and the probabilities are doubles, as in macrograd.
+
+- 1020 picks from macrograd for the same scores and uniform numbers (50 cases: 5 temperatures, ties, `-0`, `-inf`, uniform numbers right on a border): all the same.
+- 6144 picks at `V` from 1 to 50257 against a CPU version that sorts: all the same.
+- 2^20 draws from one row: each id's count is within 0.9 standard deviations of its probability.
+- All 23 deliberate bugs in the kernel fail the test.
+
+One kind of case can differ from macrograd: when the kept probabilities add up to exactly `top_p`, rounding decides if one more id is kept. With ten tied scores and `top_p` 0.8, macrograd keeps nine, since eight times 0.1 adds up to 0.7999999999999999 there, and the kernel keeps eight. The fixture leaves that out.
+
+| Rows | V | Plain | top_k 40 | top_p 0.9 | Both |
+|---|---|---|---|---|---|
+| 1 | 65 | 0.014 ms | 0.100 ms | 0.111 ms | 0.197 ms |
+| 1 | 50257 | 0.27 ms | 2.1 ms | 4.4 ms | 5.9 ms |
+| 64 | 50257 | 2.8 ms | 15.9 ms | 31.6 ms | 33.9 ms |
+
+`./build/train_gpt --top-k 5` or `--top-p 0.9` writes with them. It uses `cpu_sample` from the same file: the scores of one row of 65 come back to the CPU anyway, and a launch would take longer than the draw. Without the options it writes the same 300 characters as before. With `--top-k 1` it gets stuck on "the the the".
 
 ### Char GPT: a CUDA graph for the step
 
