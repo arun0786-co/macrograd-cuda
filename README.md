@@ -29,6 +29,7 @@ Each kernel gets a CPU reference, a correctness test and a timing.
 - [x] nesterov, Adagrad, RMSprop, Lion and EMA
 - [x] rnn, lstm and gru cells
 - [x] einsum
+- [x] grouped-query attention
 
 ### 2. Train an MLP on MNIST
 
@@ -66,10 +67,11 @@ The two repos are kept at the same set of ops. This is where each part of macrog
 | `conv2d`, `max_pool2d`, `avg_pool2d` | `conv2d.cu`, `pool2d.cu` |
 | `linear`, `dropout`, `embedding`, `swiglu` | `linear.cu`, `dropout.cu`, `embedding.cu`, `swiglu.cu` |
 | attention, `rotary_embedding` | `attention*.cu`, `rope.cu` |
+| `num_kv_heads` (grouped-query attention) | `attention_small.cu`, `--kv-heads` in `gpt/train_gpt.cu` |
 | `rnn_cell`, `lstm_cell`, `gru_cell` | `recurrent.cu` |
 | `SGD`, `Adam`, `AdamW`, `Adagrad`, `RMSprop`, `Lion`, `EMA`, `clip_grad_norm` | `optim.cu`, `optim_more.cu`, `clip_grad_norm.cu` |
 
-`reshape`, `squeeze`, `unsqueeze` and `flatten` don't touch the values, and the lr schedules, weight init and `gradcheck` run on the CPU, so they have no kernel. Not here yet: grouped-query attention (`num_kv_heads`) and `sample`'s `top_k` and `top_p`.
+`reshape`, `squeeze`, `unsqueeze` and `flatten` don't touch the values, and the lr schedules, weight init and `gradcheck` run on the CPU, so they have no kernel. Not here yet: `sample`'s `top_k` and `top_p`.
 
 ## Layout
 
@@ -910,6 +912,35 @@ A training step takes 1.69 ms on the GPU and 514 ms in macrograd, 304 times as l
 (causal in every row.) The naive versions, from `attention.cu` and `attention_backward.cu`, launch two matmuls per head in the forward and six in the backward, so their time grows with the number of heads. Here 32 and 256 heads of 16 positions take about the same time, since 256 blocks still don't fill the GPU for long. In the char GPT this takes a training step from 1.663 to 0.383 ms.
 
 All 9 deliberate bugs I put into copies of the file fail the test. One got through at first: a backward that loaded only part of `v` still passed, because the forward launched just before it had left the right values in the same spot of shared memory. The test now fills shared memory with nan before every launch.
+
+### Grouped-query attention
+
+With macrograd's `num_kv_heads`, several neighbouring query heads share one key and value head. `attention_small` and its backward take the number of query heads per key head as `group`. The forward still has one block per query head, and block `h` reads key head `h / group`. The backward has one block per key head, which takes its query heads one after another, so `dk` and `dv` are still never added to by two threads.
+
+- 6 shapes with groups of 2, 3, 4 and 8, causal and not, against the CPU in double: largest error 3.9e-7. With `group = 1` the 10 shapes from before give 4.7e-7, as they did.
+- `./build/train_gpt --kv-heads 2 --check` matches macrograd's model with `num_kv_heads=2` (`tests/gpt_2kvheads_macrograd.txt`): gradients within 1.2e-7, the first 10 losses within 2.2e-7, and the scores while writing with the cache within 5.6e-7. The four older checks still pass.
+- All 26 deliberate bugs fail the tests, 13 in the kernel and 13 in `train_gpt`.
+
+256 query heads, `d = 8`, causal:
+
+| Key heads | T = 16 forward | T = 16 backward | T = 64 forward | T = 64 backward |
+|---|---|---|---|---|
+| 256 | 14.9 µs | 31.2 µs | 346.9 µs | 605.9 µs |
+| 128 | 14.8 µs | 48.9 µs | 346.9 µs | 699.6 µs |
+| 64 | 14.9 µs | 89.0 µs | 347.1 µs | 919.4 µs |
+| 32 | 14.9 µs | 162.7 µs | 347.1 µs | 923.3 µs |
+
+Fewer key heads mean fewer blocks in the backward, and with less than a few per SM the GPU isn't full, so it gets slower. The char GPT shows the same:
+
+| Key heads | Weights | Val loss at 1500 | ms per step (graph) |
+|---|---|---|---|
+| 4 | 16,907 | 2.109 | 0.295 |
+| 2 | 15,851 | 2.123 | 0.356 |
+| 1 | 15,323 | 2.098 | 0.393 |
+
+(one run each.) Part of that is the linears: q's is now wider than k's and v's, so it has its own launches and only those two share. What gets smaller is the cache for writing, by the number of query heads per key head. At 16 cached positions that saves no time: 300 characters take 23.9 ms with 2 key heads and 22.4 with 4.
+
+Only `attention_small` takes `group`. For shapes that don't fit in its shared memory, `copy.cu`'s expand can write each key head out once per query head for the other attention kernels, which is what macrograd does.
 
 ### Char GPT: a CUDA graph for the step
 
