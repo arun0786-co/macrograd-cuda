@@ -36,6 +36,9 @@
 //                               layer norm and a gelu MLP (tests/gpt_defaults_macrograd.txt)
 //   --layers n                  n blocks instead of 1 (the check has a fixture for 2,
 //                               LLaMA-style: tests/gpt_2layers_macrograd.txt)
+//   --kv-heads n                grouped-query attention, macrograd's num_kv_heads: n key and
+//                               value heads, each shared by H / n query heads (the check has
+//                               a fixture for 2: tests/gpt_2kvheads_macrograd.txt)
 //   -DGPT_T=64 -DGPT_D=128 ...  other sizes, when building: T, D, H (heads) and B
 //   --naive-attention           uses the per-head matmuls of attention.cu and
 //                               attention_backward.cu instead of attention_small.cu
@@ -120,6 +123,9 @@ const int T = GPT_T, D = GPT_D, H = GPT_H, HD = D / H, F = 8 * D / 3, HID = 4 * 
           B = GPT_B, N = B * T;
 // --layers n stacks n blocks; train_gpt.py has 1
 int g_layers = 1;
+// --kv-heads n has n key and value heads, each shared by H / n query heads
+int g_kv_heads = H;
+int kv_dim() { return g_kv_heads * HD; }
 const int STEPS = 1500, VAL_BATCHES = 16, CHECK_STEPS = 10;
 const double LR = 0.01, WEIGHT_DECAY = 0.01;
 const int THREADS = 256;
@@ -270,8 +276,8 @@ struct Model {
             a("ln1", 1, D, '1');
             if (!g_llama) a("ln1b", 1, D, '0');
             a("wq", D, D, 'u'), a("bq", 1, D, '0');
-            a("wk", D, D, 'u'), a("bk", 1, D, '0');
-            a("wv", D, D, 'u'), a("bv", 1, D, '0');
+            a("wk", D, kv_dim(), 'u'), a("bk", 1, kv_dim(), '0');
+            a("wv", D, kv_dim(), 'u'), a("bv", 1, kv_dim(), '0');
             a("wo", D, D, 'u'), a("bo", 1, D, '0');
             a("ln2", 1, D, '1');
             if (g_llama) {
@@ -318,16 +324,16 @@ struct Model {
 
 // ---- kernels of its own: heads apart and back together ----
 
-// (B, T, H, HD), which is (N, D), to (B, H, T, HD) for SPLIT, and back for !SPLIT. n is
-// N * D, or less when fewer sequences go through
+// (B, T, heads, HD) to (B, heads, T, HD) for SPLIT, and back for !SPLIT. heads is H, or
+// g_kv_heads for keys and values. n is N * heads * HD, or less when fewer sequences go through
 template <bool SPLIT>
-__global__ void heads_kernel(const float *in, float *out, int n) {
+__global__ void heads_kernel(const float *in, float *out, int n, int heads) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
     }
-    int c = i % HD, h = (i / HD) % H, t = (i / D) % T, b = i / (T * D);
-    int j = ((b * H + h) * T + t) * HD + c;
+    int dim = heads * HD, c = i % HD, h = (i / HD) % heads, t = (i / dim) % T, b = i / (T * dim);
+    int j = ((b * heads + h) * T + t) * HD + c;
     if (SPLIT) {
         out[j] = in[i];
     } else {
@@ -353,20 +359,23 @@ __global__ void positions_backward(const float *dx, float *dpos) {
     }
 }
 
-void split_heads(const float *in, float *out, int rows = N) {
-    heads_kernel<true><<<(rows * D + THREADS - 1) / THREADS, THREADS>>>(in, out, rows * D);
+void split_heads(const float *in, float *out, int rows = N, int heads = H) {
+    int n = rows * heads * HD;
+    heads_kernel<true><<<(n + THREADS - 1) / THREADS, THREADS>>>(in, out, n, heads);
 }
-void merge_heads(const float *in, float *out, int rows = N) {
-    heads_kernel<false><<<(rows * D + THREADS - 1) / THREADS, THREADS>>>(in, out, rows * D);
+void merge_heads(const float *in, float *out, int rows = N, int heads = H) {
+    int n = rows * heads * HD;
+    heads_kernel<false><<<(n + THREADS - 1) / THREADS, THREADS>>>(in, out, n, heads);
 }
 
 // writing with cached keys and values: the newest character's query, one per head, against
-// the cached keys and values of positions lo .. p, which are (H, cap, HD). the arithmetic
-// goes in the same order as a row of attention_small's. one block per head
-__global__ void attend_cached(const float *q, const float *kc, const float *vc, float *out, int lo, int p, int cap) {
+// the cached keys and values of positions lo .. p, which are (H / group, cap, HD). the
+// arithmetic goes in the same order as a row of attention_small's. one block per query head
+__global__ void attend_cached(const float *q, const float *kc, const float *vc, float *out, int lo, int p, int cap,
+                              int group) {
     __shared__ float w[T];
-    int h = blockIdx.x, n = p - lo + 1;
-    const float *qh = q + h * HD, *k = kc + ((size_t)h * cap + lo) * HD, *v = vc + ((size_t)h * cap + lo) * HD;
+    int h = blockIdx.x, hk = h / group, n = p - lo + 1;
+    const float *qh = q + h * HD, *k = kc + ((size_t)hk * cap + lo) * HD, *v = vc + ((size_t)hk * cap + lo) * HD;
     float scale = 1.0f / sqrtf((float)HD);
     for (int j = threadIdx.x; j < n; j += blockDim.x) {
         float s = 0.0f;
@@ -479,7 +488,8 @@ struct Gpt {
     // one launch per matmul for all three, as do gate and up's. that needs each group evenly
     // spaced. the weights are, since Model lays them out as wq bq wk bk wv bv (and wg bg wu
     // bu), and so are their gradients in dw. the activations and their gradients are
-    // allocated next to each other below
+    // allocated next to each other below. with fewer key heads q's linear is wider than k's
+    // and v's, so it goes alone and those two together
     bool batched = !g_separate_linears;
     void mark(const char *name) {
         if (parts) parts->mark(name);
@@ -564,13 +574,17 @@ struct Gpt {
         mark("norm");
         norm_forward(x, p.ln1, p.ln1b, a.h1, a.mean1, a.r1, R);
         mark("q, k, v linear");
-        if (batched) {
+        int K = kv_dim();
+        if (batched && K != D) {
+            lin::linear_forward(a.h1, W(p.wq), W(p.bq), a.q, R, D, D);
+            lin::linear_forward_many(a.h1, W(p.wk), W(p.bk), a.k, 2, p.wv - p.wk, N * D, R, D, K);
+        } else if (batched) {
             // the step from q's output to k's is the buffers' gap, N * D, however many rows run
             lin::linear_forward_many(a.h1, W(p.wq), W(p.bq), a.q, 3, p.wk - p.wq, N * D, R, D, D);
         } else {
             lin::linear_forward(a.h1, W(p.wq), W(p.bq), a.q, R, D, D);
-            lin::linear_forward(a.h1, W(p.wk), W(p.bk), a.k, R, D, D);
-            lin::linear_forward(a.h1, W(p.wv), W(p.bv), a.v, R, D, D);
+            lin::linear_forward(a.h1, W(p.wk), W(p.bk), a.k, R, D, K);
+            lin::linear_forward(a.h1, W(p.wv), W(p.bv), a.v, R, D, K);
         }
     }
 
@@ -616,18 +630,18 @@ struct Gpt {
         BlockA &a = ba[l];
         qkv_forward(l, R);
         mark("heads apart and together, rope");
-        split_heads(a.q, a.qh, R), split_heads(a.k, a.kh, R), split_heads(a.v, a.vh, R);
+        split_heads(a.q, a.qh, R), split_heads(a.k, a.kh, R, g_kv_heads), split_heads(a.v, a.vh, R, g_kv_heads);
         // the default model has no rope: attention gets the heads as they are
         const float *qa = g_llama ? a.qr : a.qh, *ka = g_llama ? a.kr : a.kh;
         if (g_llama) {
             rp::rope_forward(a.qh, a.qr, rope, (size_t)seqs * H * T, T, HD);
-            rp::rope_forward(a.kh, a.kr, rope, (size_t)seqs * H * T, T, HD);
+            rp::rope_forward(a.kh, a.kr, rope, (size_t)seqs * g_kv_heads * T, T, HD);
         }
         mark("attention");
         if (g_naive_attention) {
             attb::naive::attention_naive(qa, ka, a.vh, S, a.att, seqs * H, T, T, HD, HD, true);
         } else {
-            small::attention_small(qa, ka, a.vh, nullptr, a.att, seqs * H, T, T, HD, HD, true);
+            small::attention_small(qa, ka, a.vh, nullptr, a.att, seqs * H, T, T, HD, HD, true, H / g_kv_heads);
         }
         mark("heads apart and together, rope");
         merge_heads(a.att, a.o, R);
@@ -635,7 +649,7 @@ struct Gpt {
     }
 
     // ---- writing with cached keys and values, for the LLaMA-style model ----
-    // each block keeps every position's keys (after rope) and values, (H, cap, HD), so a new
+    // each block keeps every position's keys (after rope) and values, (g_kv_heads, cap, HD), so a new
     // character goes through the model alone, as one row, at its own position. rope_long
     // turns positions 0 .. cap - 1
     int cap = 0;
@@ -651,19 +665,19 @@ struct Gpt {
         CUDA_CHECK(cudaFree(rope_long));
         cap = capacity;
         kc.assign(g_layers, nullptr), vc.assign(g_layers, nullptr);
-        for (int l = 0; l < g_layers; l++) kc[l] = alloc((size_t)H * cap * HD), vc[l] = alloc((size_t)H * cap * HD);
+        for (int l = 0; l < g_layers; l++) kc[l] = alloc((size_t)cap * kv_dim()), vc[l] = alloc((size_t)cap * kv_dim());
         std::vector<float2> table = rp::rope_table(cap, HD, 10000.0, 0);
         CUDA_CHECK(cudaMalloc(&rope_long, table.size() * sizeof(float2)));
         CUDA_CHECK(cudaMemcpy(rope_long, table.data(), table.size() * sizeof(float2), cudaMemcpyHostToDevice));
     }
 
     // after forward(ids, targets, 1) on a prompt of L characters: each block's keys and
-    // values of positions 0 .. L - 1, which are (H, T, HD) there, into the cache
+    // values of positions 0 .. L - 1, which are (g_kv_heads, T, HD) there, into the cache
     void cache_prompt(int L) {
         for (int l = 0; l < g_layers; l++) {
             size_t row = HD * sizeof(float);
-            CUDA_CHECK(cudaMemcpy2DAsync(kc[l], cap * row, ba[l].kr, T * row, L * row, H, cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy2DAsync(vc[l], cap * row, ba[l].vh, T * row, L * row, H, cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy2DAsync(kc[l], cap * row, ba[l].kr, T * row, L * row, g_kv_heads, cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy2DAsync(vc[l], cap * row, ba[l].vh, T * row, L * row, g_kv_heads, cudaMemcpyDeviceToDevice));
         }
     }
 
@@ -679,10 +693,10 @@ struct Gpt {
             qkv_forward(l, 1);
             // one row of q is the H heads side by side, so each head is a row for rope
             rp::rope_forward(a.q, a.qr, rope_long + (size_t)p * HD / 2, H, 1, HD);
-            rp::rope_forward(a.k, a.kr, rope_long + (size_t)p * HD / 2, H, 1, HD);
-            CUDA_CHECK(cudaMemcpy2DAsync(kc[l] + (size_t)p * HD, cap * row, a.kr, row, row, H, cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy2DAsync(vc[l] + (size_t)p * HD, cap * row, a.v, row, row, H, cudaMemcpyDeviceToDevice));
-            attend_cached<<<H, 64>>>(a.qr, kc[l], vc[l], a.o, lo, p, cap);
+            rp::rope_forward(a.k, a.kr, rope_long + (size_t)p * HD / 2, g_kv_heads, 1, HD);
+            CUDA_CHECK(cudaMemcpy2DAsync(kc[l] + (size_t)p * HD, cap * row, a.kr, row, row, g_kv_heads, cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy2DAsync(vc[l] + (size_t)p * HD, cap * row, a.v, row, row, g_kv_heads, cudaMemcpyDeviceToDevice));
+            attend_cached<<<H, 64>>>(a.qr, kc[l], vc[l], a.o, lo, p, cap, H / g_kv_heads);
             finish_block(l, 1);
         }
         norm_forward(ba.back().out, m["lnf"].offset, 0, h3, mean3, r3, 1);
@@ -735,21 +749,26 @@ struct Gpt {
         if (g_naive_attention) {
             attb::attention_backward(qa, ka, a.vh, G.datt, dqa, dka, G.dvh, P, dP, scratch, B * H, T, T, HD, HD, true);
         } else {
-            small::attention_small_backward(qa, ka, a.vh, G.datt, dqa, dka, G.dvh, B * H, T, T, HD, HD, true);
+            small::attention_small_backward(qa, ka, a.vh, G.datt, dqa, dka, G.dvh, B * H, T, T, HD, HD, true,
+                                            H / g_kv_heads);
         }
         mark("heads apart and together, rope");
         if (g_llama) {
             rp::rope_backward(G.dqr, G.dqh, rope, (size_t)B * H * T, T, HD);
-            rp::rope_backward(G.dkr, G.dkh, rope, (size_t)B * H * T, T, HD);
+            rp::rope_backward(G.dkr, G.dkh, rope, (size_t)B * g_kv_heads * T, T, HD);
         }
-        merge_heads(G.dqh, G.dq), merge_heads(G.dkh, G.dk), merge_heads(G.dvh, G.dv);
+        merge_heads(G.dqh, G.dq), merge_heads(G.dkh, G.dk, N, g_kv_heads), merge_heads(G.dvh, G.dv, N, g_kv_heads);
         mark("q, k, v linear");
-        if (batched) {
+        int K = kv_dim();
+        if (batched && K != D) {
+            lin::linear_backward(a.h1, W(p.wq), G.dq, G.dh1, dW(p.wq), dW(p.bq), N, D, D);
+            lin::linear_backward_many(a.h1, W(p.wk), G.dk, G.dh1, dW(p.wk), dW(p.bk), 2, p.wv - p.wk, N * D, N, D, K);
+        } else if (batched) {
             lin::linear_backward_many(a.h1, W(p.wq), G.dq, G.dh1, dW(p.wq), dW(p.bq), 3, p.wk - p.wq, N * D, N, D, D);
         } else {
             lin::linear_backward(a.h1, W(p.wq), G.dq, G.dh1, dW(p.wq), dW(p.bq), N, D, D);
-            lin::linear_backward(a.h1, W(p.wk), G.dk, G.dh1, dW(p.wk), dW(p.bk), N, D, D);
-            lin::linear_backward(a.h1, W(p.wv), G.dv, G.dh1, dW(p.wv), dW(p.bv), N, D, D);
+            lin::linear_backward(a.h1, W(p.wk), G.dk, G.dh1, dW(p.wk), dW(p.bk), N, D, K);
+            lin::linear_backward(a.h1, W(p.wv), G.dv, G.dh1, dW(p.wv), dW(p.bv), N, D, K);
         }
         mark("norm");
         norm_backward(x, p.ln1, p.ln1b, G.dh1, a.mean1, a.r1, din);
@@ -814,6 +833,13 @@ std::vector<std::string> fixture_lines(const char *key) {
     if (!g_llama && g_layers != 1) {
         fprintf(stderr, "there's no fixture for the default model with %d layers\n", g_layers);
         exit(1);
+    }
+    if (g_kv_heads != H) {
+        if (g_kv_heads != 2 || !g_llama || g_layers != 1) {
+            fprintf(stderr, "the only fixture with fewer key heads is the 1-layer LLaMA-style model with 2\n");
+            exit(1);
+        }
+        name = "gpt_2kvheads";
     }
     std::string full = "tests/" + name + "_macrograd.txt";
     const char *path = full.c_str();
@@ -1318,9 +1344,18 @@ int main(int argc, char **argv) {
         g_separate_linears = g_separate_linears || !strcmp(argv[i], "--separate-linears");
         g_llama = g_llama && strcmp(argv[i], "--defaults");
         if (!strcmp(argv[i], "--layers") && i + 1 < argc) g_layers = atoi(argv[++i]);
+        if (!strcmp(argv[i], "--kv-heads") && i + 1 < argc) g_kv_heads = atoi(argv[++i]);
     }
     if (g_layers < 1) {
         fprintf(stderr, "--layers needs a number >= 1\n");
+        return 1;
+    }
+    if (g_kv_heads < 1 || H % g_kv_heads) {
+        fprintf(stderr, "--kv-heads needs a number that divides the %d heads\n", H);
+        return 1;
+    }
+    if (g_naive_attention && g_kv_heads != H) {
+        fprintf(stderr, "--naive-attention has no shared key heads, leave out --kv-heads\n");
         return 1;
     }
     if (T * HD > 0 && !small::attention_small_fits(T, T, HD, HD) && !g_naive_attention) {
@@ -1328,6 +1363,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("%d x %d characters, dim %d, %d heads, %d layer%s\n", B, T, D, H, g_layers, g_layers > 1 ? "s" : "");
+    if (g_kv_heads != H) printf("%d key and value head%s\n", g_kv_heads, g_kv_heads > 1 ? "s" : "");
     printf("model: %s\n", g_llama ? "LLaMA-style (rope, rms norm, swiglu)" : "train_gpt.py's defaults (learned positions, layer norm, gelu MLP)");
     printf("attention: %s\n", g_naive_attention ? "naive, per head" : "attention_small, all heads at once");
     printf("linears: %s\n", g_separate_linears ? "one launch each" : "q, k, v (and gate, up) batched");
