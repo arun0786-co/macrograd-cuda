@@ -2,12 +2,13 @@
 # GPT (train_gpt.py with POSITIONS = "rope", NORM = "rms", MLP = "swiglu") on its first
 # training steps. needs macrograd next to this repo, or its path, and its tiny shakespeare
 # file (datasets/tinyshakespeare.txt there, downloaded by its train_gpt.py):
-#   python3 tests/make_gpt_fixture.py [path/to/macrograd] [--defaults] [--layers n]
+#   python3 tests/make_gpt_fixture.py [path/to/macrograd] [--defaults] [--layers n] [--kv-heads n]
 #
 # --defaults does the same for train_gpt.py's own defaults (learned positions, layer norm,
 # gelu MLP) and writes tests/gpt_defaults_macrograd.txt instead. --layers n stacks n
 # LLaMA-style blocks and writes tests/gpt_<n>layers_macrograd.txt, the blocks' tensors
-# named 0.wq, 1.wq and so on.
+# named 0.wq, 1.wq and so on. --kv-heads n is grouped-query attention with n key and value
+# heads in the one-layer LLaMA-style model, and writes tests/gpt_<n>kvheads_macrograd.txt.
 #
 # the model is built the way train_gpt.py builds it, after random.seed(0), so the weights
 # are the ones a run of train_gpt.py starts from. the CUDA side makes the same weights and
@@ -30,9 +31,13 @@ here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
 defaults = "--defaults" in args
 layers = int(args[args.index("--layers") + 1]) if "--layers" in args else 1
+kv_heads = int(args[args.index("--kv-heads") + 1]) if "--kv-heads" in args else None
 if defaults and layers != 1:
     sys.exit("--defaults is for one layer")
-paths = [a for k, a in enumerate(args) if a not in ("--defaults", "--layers") and (k == 0 or args[k - 1] != "--layers")]
+if kv_heads and (defaults or layers != 1):
+    sys.exit("--kv-heads is for the one-layer LLaMA-style model")
+paths = [a for k, a in enumerate(args) if a not in ("--defaults", "--layers", "--kv-heads")
+         and (k == 0 or args[k - 1] not in ("--layers", "--kv-heads"))]
 root = paths[0] if paths else os.path.join(here, "..", "..", "macrograd")
 sys.path.insert(0, root)
 from engine import tensor, no_grad
@@ -59,7 +64,7 @@ if defaults:
     blocks = [transformer_block(DIM, HEADS)]
     ln = layer_norm(DIM)
 else:
-    blocks = [transformer_block(DIM, HEADS, norm="rms", mlp="swiglu", rope=True) for _ in range(layers)]
+    blocks = [transformer_block(DIM, HEADS, norm="rms", mlp="swiglu", rope=True, num_kv_heads=kv_heads) for _ in range(layers)]
     ln = rms_norm(DIM)
 head = linear(DIM, len(chars))
 named = [("tok", tok.weight)] + ([("pos", pos.weight)] if defaults else [])
@@ -144,6 +149,8 @@ for n, row in enumerate(rows):
     lines.append(f"write {PROMPT + n} {math.sqrt(sum(v * v for v in s)):.17g} {sum(v * h(i) for i, v in enumerate(s)):.17g}")
 
 name = "gpt_defaults_macrograd.txt" if defaults else "gpt_macrograd.txt" if layers == 1 else f"gpt_{layers}layers_macrograd.txt"
+if kv_heads:
+    name = f"gpt_{kv_heads}kvheads_macrograd.txt"
 with open(os.path.join(here, name), "w") as f:
     f.write("\n".join(lines) + "\n")
 print(f"wrote {len(lines)} lines to tests/{name}")
