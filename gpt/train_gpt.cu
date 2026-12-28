@@ -39,6 +39,8 @@
 //   --kv-heads n                grouped-query attention, macrograd's num_kv_heads: n key and
 //                               value heads, each shared by H / n query heads (the check has
 //                               a fixture for 2: tests/gpt_2kvheads_macrograd.txt)
+//   --top-k k, --top-p p        when writing, only pick from the k likeliest characters, or the
+//                               fewest that add up to p, like macrograd's sample
 //   -DGPT_T=64 -DGPT_D=128 ...  other sizes, when building: T, D, H (heads) and B
 //   --naive-attention           uses the per-head matmuls of attention.cu and
 //                               attention_backward.cu instead of attention_small.cu
@@ -59,6 +61,8 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
@@ -94,6 +98,9 @@ namespace xent {
 namespace opt {
 #include "../kernels/optim.cu"
 }
+namespace smp {
+#include "../kernels/sample.cu"
+}
 namespace lin = attb::naive::lin;
 
 // --naive-attention uses attention.cu's and attention_backward.cu's per-head matmuls instead
@@ -126,6 +133,9 @@ int g_layers = 1;
 // --kv-heads n has n key and value heads, each shared by H / n query heads
 int g_kv_heads = H;
 int kv_dim() { return g_kv_heads * HD; }
+// --top-k and --top-p, for writing; 0 and 1 are off
+int g_top_k = 0;
+double g_top_p = 1.0;
 const int STEPS = 1500, VAL_BATCHES = 16, CHECK_STEPS = 10;
 const double LR = 0.01, WEIGHT_DECAY = 0.01;
 const int THREADS = 256;
@@ -1116,15 +1126,14 @@ struct Run {
 // ---- writing text ----
 
 // train_gpt.py's generate: Writer gives the scores for the next character, and macrograd's
-// sample picks it with temperature, from rng. the draw is sample's, on the CPU in double:
-// the 65 probabilities laid end to end and the one a uniform u lands in
+// sample picks it with temperature, --top-k and --top-p, from rng. that's cpu_sample from
+// sample.cu: for one row of 65 scores a launch would take longer than the draw does
 std::string generate(Gpt &gpt, const Text &text, PyRandom &rng, const std::string &prompt, int length,
                      double temperature, double *ms) {
     std::vector<int> ids;
     for (char c : prompt) ids.push_back((int)text.chars.find(c));
     int V = text.vocab;
     std::vector<float> scores(V);
-    std::vector<double> p(V);
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
@@ -1135,22 +1144,7 @@ std::string generate(Gpt &gpt, const Text &text, PyRandom &rng, const std::strin
             writer.feed(ids.back());
         }
         writer.scores(scores.data());
-        // softmax(z / temperature), then the draw
-        double m = -INFINITY, total = 0.0;
-        for (int i = 0; i < V; i++) m = std::max(m, scores[i] / temperature);
-        for (int i = 0; i < V; i++) total += (p[i] = exp(scores[i] / temperature - m));
-        for (int i = 0; i < V; i++) p[i] /= total;
-        double u = rng.random(), end = 0.0;
-        int pick = -1;
-        for (int i = 0; i < V && pick < 0; i++) {
-            end += p[i];
-            if (u < end) pick = i;
-        }
-        if (pick < 0) {
-            for (int i = 0; i < V; i++)
-                if (p[i] > 0) pick = i;
-        }
-        ids.push_back(pick);
+        ids.push_back(smp::cpu_sample(scores.data(), rng.random(), V, temperature, g_top_k, g_top_p));
     }
     CUDA_CHECK(cudaEventRecord(stop));
     CUDA_CHECK(cudaEventSynchronize(stop));
@@ -1345,6 +1339,8 @@ int main(int argc, char **argv) {
         g_llama = g_llama && strcmp(argv[i], "--defaults");
         if (!strcmp(argv[i], "--layers") && i + 1 < argc) g_layers = atoi(argv[++i]);
         if (!strcmp(argv[i], "--kv-heads") && i + 1 < argc) g_kv_heads = atoi(argv[++i]);
+        if (!strcmp(argv[i], "--top-k") && i + 1 < argc) g_top_k = atoi(argv[++i]);
+        if (!strcmp(argv[i], "--top-p") && i + 1 < argc) g_top_p = atof(argv[++i]);
     }
     if (g_layers < 1) {
         fprintf(stderr, "--layers needs a number >= 1\n");
@@ -1352,6 +1348,10 @@ int main(int argc, char **argv) {
     }
     if (g_kv_heads < 1 || H % g_kv_heads) {
         fprintf(stderr, "--kv-heads needs a number that divides the %d heads\n", H);
+        return 1;
+    }
+    if (g_top_k < 0 || !(g_top_p > 0.0 && g_top_p <= 1.0)) {
+        fprintf(stderr, "--top-k needs a number >= 0 (0 is off), --top-p one above 0 and up to 1\n");
         return 1;
     }
     if (g_naive_attention && g_kv_heads != H) {
